@@ -395,13 +395,20 @@ def test_planted_anomaly_flags_exactly_the_planted_skill(endpoint, tmp_path):
     assert sections["alpha-skill"] == [("quokka mammoth zebra", pytest.approx(1.0))]
 
 
-def test_documented_invocation_verbatim_without_embed_flags(endpoint, tmp_path):
+def test_documented_invocation_verbatim_without_embed_flags(endpoint, tmp_path, monkeypatch):
     """Round 3 P2: ticket 05 / skeleton C5's exact command works unchanged.
 
     The documented invocation omits --embed-model/--embed-timeout-ms; the
     run config's defaults (embed_model_id/embed_timeout_ms) resolve them,
     so it replays in the same vector space as the explicit invocation.
+
+    The workspace config must name no settings entry here, or the resolved
+    default is whatever that machine happens to configure and the parity
+    check compares against a foreign model. Pointing HERMES_HOME at an
+    empty directory is that "no custom config" case; without it the test
+    passes only on a host whose own config still names the builtin model.
     """
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "no-workspace-config"))
     paths = make_case(tmp_path)
     command = [
         sys.executable,
