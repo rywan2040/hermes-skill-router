@@ -379,7 +379,7 @@ def test_a_failed_record_write_leaves_the_previous_record_and_no_sibling(
 def test_the_real_dispatcher_records_the_session_id_and_no_turn_id(
     tmp_path, fake_clients, monkeypatch
 ):
-    from tools.registry import registry
+    registry = pytest.importorskip("tools.registry").registry
 
     remember_partition("cli-session", partition())
     ctx = RecordingContext(settings(tmp_path))
@@ -563,7 +563,7 @@ def test_skill_path_uses_the_public_host_lookup(monkeypatch):
     module.locate_skill = locate_skill
     _fake_host(monkeypatch, module)
 
-    assert tools_module.skill_path("alpha") == "/skills/alpha/SKILL.md"
+    assert tools_module.skill_path("alpha") == str(Path("/skills") / "alpha" / "SKILL.md")
     assert seen == {"name": "alpha", "category": None, "roots": [(1, Path("/skills"))]}
 
 

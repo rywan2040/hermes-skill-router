@@ -30,7 +30,7 @@ from hermes_skill_router.config import DEFAULTS, load  # noqa: E402
 
 README = ROOT / "README.md"
 AFTER_INSTALL = ROOT / "after-install.md"
-COMMAND = "python3 tools/setup_models.py"
+COMMAND = "tools/setup_models.py"
 
 
 @pytest.fixture()
@@ -389,6 +389,7 @@ def clean_home(tmp_path, monkeypatch):
     xdg = tmp_path / "xdg"
     xdg.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
     return home, xdg
 
@@ -480,7 +481,7 @@ def test_linux_installs_and_starts_the_two_units(clean_home, monkeypatch, capsys
 
     unit_dir = xdg / "systemd" / "user"
     embed = (unit_dir / "hermes-skill-router-embed.service").read_text(encoding="utf-8")
-    assert f'Environment="HSR_MODEL_DIR={home / ".cache/hermes-skill-router/models/bge-m3"}"' in embed
+    assert f'Environment="HSR_MODEL_DIR={(home / ".cache/hermes-skill-router/models/bge-m3").as_posix()}"' in embed
     assert f"WorkingDirectory={ROOT}" in embed
     assert f"ExecStart={sys.executable} -m service.embed_server" in embed
     for author_path in (
@@ -488,9 +489,9 @@ def test_linux_installs_and_starts_the_two_units(clean_home, monkeypatch, capsys
         "/home/wilder/.scripts",
     ):
         assert author_path not in embed, "the bundled unit's author paths must be replaced"
-    assert str(home / ".cache/hermes-skill-router/models/bge-m3") in embed
+    assert (home / ".cache/hermes-skill-router/models/bge-m3").as_posix() in embed
     decider = (unit_dir / "hermes-skill-router-decider.service").read_text(encoding="utf-8")
-    assert f'Environment="DECIDER_DIR={home / ".cache/hermes-skill-router/models/tasksource-decider-nano"}"' in decider
+    assert f'Environment="DECIDER_DIR={(home / ".cache/hermes-skill-router/models/tasksource-decider-nano").as_posix()}"' in decider
     assert f"ExecStart={sys.executable} -m service.decider_rerank_server" in decider
     assert ["systemctl", "--user", "daemon-reload"] in commands
     assert ["systemctl", "--user", "enable", "--now", "hermes-skill-router-embed.service"] in commands
@@ -502,8 +503,8 @@ def test_a_spaced_model_directory_verifies_with_no_invalid_assignment(tmp_path):
     spaced = tmp_path / "my models dir"
     embed = setup._embed_unit_text(spaced)
     decider = setup._decider_unit_text(spaced)
-    full_embed = str(spaced / "bge-m3")
-    full_decider = str(spaced / "tasksource-decider-nano")
+    full_embed = (spaced / "bge-m3").as_posix()
+    full_decider = (spaced / "tasksource-decider-nano").as_posix()
     assert f'Environment="HSR_MODEL_DIR={full_embed}"' in embed
     assert f'Environment="DECIDER_DIR={full_decider}"' in decider
     if shutil.which("systemd-analyze") is None:
@@ -575,8 +576,8 @@ def test_the_environment_value_survives_dollar_and_specifier_characters(
         for item in setup._embed_unit_text(directory).splitlines()
         if item.startswith('Environment="HSR_MODEL_DIR=')
     )
-    assert line == f'Environment="HSR_MODEL_DIR={tmp_path}/{expected_fragment}/bge-m3"'
-    assert _parse_systemd_env(line) == str(directory / "bge-m3")
+    assert line == f'Environment="HSR_MODEL_DIR={tmp_path.as_posix()}/{expected_fragment}/bge-m3"'
+    assert _parse_systemd_env(line) == (directory / "bge-m3").as_posix()
 
 
 def test_installing_the_unit_replaces_a_symlink_without_editing_its_target(clean_home, monkeypatch, tmp_path):

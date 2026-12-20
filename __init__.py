@@ -48,7 +48,7 @@ if __package__:
     from .hermes_skill_router.router import CHAT_COMPLETIONS, INJECTED_HEADER, rewrite
     from .hermes_skill_router.search import expire_dump, forget_session
     from .hermes_skill_router.tools import register_tools
-    from .hermes_skill_router.writeback import expire_window
+    from .hermes_skill_router.writeback import expire_window, forget_session_ids
 else:  # imported as a bare module, e.g. by a test collector walking this repository
     from hermes_skill_router.config import (
         acknowledge_switch_deliveries,
@@ -59,7 +59,7 @@ else:  # imported as a bare module, e.g. by a test collector walking this reposi
     from hermes_skill_router.router import CHAT_COMPLETIONS, INJECTED_HEADER, rewrite
     from hermes_skill_router.search import expire_dump, forget_session
     from hermes_skill_router.tools import register_tools
-    from hermes_skill_router.writeback import expire_window
+    from hermes_skill_router.writeback import expire_window, forget_session_ids
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +118,10 @@ def on_session_end(session_id: str = "", task_id: str = "", **kwargs: Any) -> No
     forget_session(named, task_id=task)
     if not named and task:
         expire_dump(named, task_id=task)
+        try:
+            forget_session_ids(task, load().cache_path)
+        except Exception:
+            logger.debug("hermes-skill-router: anonymous window cleanup failed", exc_info=True)
 
 
 def register(ctx: Any) -> None:

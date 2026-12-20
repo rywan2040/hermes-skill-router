@@ -836,6 +836,7 @@ def _request_learning_scan(cfg: Config, index: Optional[Index]) -> None:
     try:
         associations.request_learning_scan(
             path,
+            state_db_path=cfg.state_db_path.strip() or None,
             catalog=[associations.CatalogSkill(name) for name in index.names],
         )
     except Exception:  # the scan is best effort; the turn's routing does not wait for it

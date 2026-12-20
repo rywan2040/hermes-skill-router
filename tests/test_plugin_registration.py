@@ -72,6 +72,8 @@ INT_KEYS = {
     "maxDisplayNames",
     "maxDescriptionChars",
     "healthCheckMs",
+    "translationTimeoutMs",
+    "translationMaxPerTurn",
 }
 FLOAT_KEYS = {"cutoff"}
 STR_KEYS = set(DEFAULTS) - BOOL_KEYS - LIST_KEYS - INT_KEYS - FLOAT_KEYS

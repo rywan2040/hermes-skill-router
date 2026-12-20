@@ -16,6 +16,8 @@ paths the live clients use rather than hardcoded ones.
 from __future__ import annotations
 
 import json
+import math
+import os
 import socket
 import urllib.error
 import urllib.request
@@ -56,7 +58,11 @@ def _is_timeout(exc: BaseException) -> bool:
 
 
 def _json_request(
-    url: str, *, body: Optional[Mapping[str, Any]], timeout: float
+    url: str,
+    *,
+    body: Optional[Mapping[str, Any]],
+    timeout: float,
+    headers: Optional[Mapping[str, str]] = None,
 ) -> tuple[bool, Any, bool]:
     """Answer ``(True, decoded_json, False)`` for a parseable 2xx, else ``(False, None, timed_out)``.
 
@@ -67,10 +73,13 @@ def _json_request(
     """
     data = None if body is None else json.dumps(body).encode("utf-8")
     method = "GET" if body is None else "POST"
+    request_headers = {"Content-Type": "application/json"}
+    if headers:
+        request_headers.update(dict(headers))
     request = urllib.request.Request(
         url,
         data=data,
-        headers={"Content-Type": "application/json"},
+        headers=request_headers,
         method=method,
     )
     try:
@@ -84,14 +93,25 @@ def _json_request(
         return False, None, False
 
 
+#: Time kept back from a capped probe so socket rounding never carries it past the deadline.
+_DEADLINE_MARGIN_S = 0.005
+
+
 def _probe_timeout(timeout: float, deadline: Optional[float]) -> Optional[float]:
-    """One probe's timeout capped by the routing deadline, or ``None`` when it is spent."""
+    """One probe's timeout capped by the routing deadline, or ``None`` when it is spent.
+
+    The remaining time is rounded down to a whole millisecond after a small margin is kept back,
+    so a capped probe cannot overshoot the budget through float rounding.
+    """
     if deadline is None:
         return timeout
-    left = deadline - monotonic()
+    left = deadline - monotonic() - _DEADLINE_MARGIN_S
     if left <= 0:
         return None
-    return min(timeout, left)
+    capped = math.floor(left * 1000.0) / 1000.0
+    if capped <= 0:
+        return None
+    return min(timeout, capped)
 
 
 def _hit_deadline(timeout: float, current: float, timed_out: bool, deadline: Optional[float]) -> bool:
@@ -115,6 +135,7 @@ def _endpoint_ready(
     bundled_base: str,
     *,
     deadline: Optional[float] = None,
+    headers: Optional[Mapping[str, str]] = None,
 ) -> Optional[bool]:
     """Whether *base* is ready: ``True`` ready, ``False`` definitively not, ``None`` indeterminate.
 
@@ -137,12 +158,19 @@ def _endpoint_ready(
     current = _probe_timeout(timeout, deadline)
     if current is None:
         return None
-    answered, _body, timed_out = _json_request(root + path, body=payload, timeout=current)
+    answered, _body, timed_out = _json_request(root + path, body=payload, timeout=current, headers=headers)
     if answered:
         return True
     if _hit_deadline(timeout, current, timed_out, deadline):
         return None
     return False
+
+
+def _bearer_headers(config: Any, attribute: str) -> Optional[dict]:
+    """Authorization header for the environment variable named by *attribute*, or ``None``."""
+    env_name = (getattr(config, attribute, "") or "").strip()
+    key = os.environ.get(env_name, "") if env_name else ""
+    return {"Authorization": f"Bearer {key}"} if key else None
 
 
 def check_setup_state(
@@ -164,6 +192,7 @@ def check_setup_state(
     negatively. Without a deadline the check is definitive, exactly as before.
     """
     embed_base = config.embed_base_url
+    embed_headers = _bearer_headers(config, "embed_api_key_env")
     embed_ready = _endpoint_ready(
         embed_base,
         config.embed_model_id,
@@ -172,6 +201,7 @@ def check_setup_state(
         config.embed_timeout_ms / 1000.0,
         BUNDLED_BASES["embed"],
         deadline=deadline,
+        headers=embed_headers,
     )
     if embed_ready is None:
         return False, ""
@@ -191,6 +221,7 @@ def check_setup_state(
         config.rerank_timeout_ms / 1000.0,
         BUNDLED_BASES["rerank"],
         deadline=deadline,
+        headers=_bearer_headers(config, "rerank_api_key_env"),
     )
     if rerank_ready is None:
         return False, ""

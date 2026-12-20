@@ -348,9 +348,9 @@ def test_a_expired_routing_deadline_never_lets_a_probe_ask_the_full_timeout(tmp_
     budgets = []
     original_request = setup_check._json_request
 
-    def observing_request(url, *, body, timeout):
+    def observing_request(url, *, body, timeout, headers=None):
         budgets.append(timeout)
-        return original_request(url, body=body, timeout=timeout)
+        return original_request(url, body=body, timeout=timeout, headers=headers)
 
     try:
         cfg = _config(tmp_path, embed, rerank, embedTimeoutMs=5000, rerankTimeoutMs=5000)
@@ -362,6 +362,27 @@ def test_a_expired_routing_deadline_never_lets_a_probe_ask_the_full_timeout(tmp_
         assert budgets, "the check must still probe while budget remains"
         assert max(budgets) <= 0.05, f"a probe asked more than the budget left: {budgets!r}"
         assert all(budget < 5.0 for budget in budgets), f"a probe asked the full timeout: {budgets!r}"
+    finally:
+        embed.close()
+        rerank.close()
+
+
+def test_setup_probes_carry_the_configured_bearer_keys(tmp_path, monkeypatch):
+    embed = FakeEndpoint(_embed_responder("/custom/embeddings"))
+    rerank = FakeEndpoint(_rerank_responder("/custom/rerank", fail=False))
+    try:
+        monkeypatch.setenv("HSR_TEST_SETUP_EMBED_KEY", "embed-token")
+        monkeypatch.setenv("HSR_TEST_SETUP_RERANK_KEY", "rerank-token")
+        cfg = _config(
+            tmp_path,
+            embed,
+            rerank,
+            embedApiKeyEnv="HSR_TEST_SETUP_EMBED_KEY",
+            rerankApiKeyEnv="HSR_TEST_SETUP_RERANK_KEY",
+        )
+        assert setup_check.check_setup_state(cfg) == (True, "")
+        assert embed.requests[0].header("Authorization") == "Bearer embed-token"
+        assert rerank.requests[0].header("Authorization") == "Bearer rerank-token"
     finally:
         embed.close()
         rerank.close()

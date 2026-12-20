@@ -22,7 +22,7 @@
 
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 
 /** The widget app id: the slash command is `/skills-routed`. */
 export const WIDGET_ID = 'skills-routed'
@@ -219,8 +219,12 @@ export function expandPath(argument) {
 /** The default path as the help line spells it (`~` instead of this machine's home dir). */
 export function helpPath(path = DEFAULT_RECORD_PATH) {
   const home = homedir()
+  const prefix = home.endsWith(sep) ? home : home + sep
 
-  return path === home ? '~' : path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path
+  if (path === home) {
+    return '~'
+  }
+  return path.startsWith(prefix) ? `~/${path.slice(prefix.length).split(sep).join('/')}` : path
 }
 
 export default function register(sdk) {

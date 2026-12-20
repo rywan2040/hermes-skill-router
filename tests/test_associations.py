@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pathlib
 import sqlite3
 import sys
@@ -560,9 +561,15 @@ def test_the_store_opens_with_schema_one_wal_and_meta_harness_hermes(tmp_path: P
         "skill",
         "skill_alias",
     ]
-    assert default_association_db_path("/home/someone") == "/home/someone/.cache/hermes-skill-router/associations.db"
-    assert association_db_path_for("/cache/hermes-skill-router/index.json") == "/cache/hermes-skill-router/associations.db"
-    assert default_state_db_path("/home/someone") == "/home/someone/.hermes/state.db"
+    assert default_association_db_path("/home/someone") == os.path.join(
+        "/home/someone", ".cache", "hermes-skill-router", "associations.db"
+    )
+    assert association_db_path_for("/cache/hermes-skill-router/index.json") == os.path.join(
+        "/cache/hermes-skill-router", "associations.db"
+    )
+    assert default_state_db_path("/home/someone") == os.path.join(
+        "/home/someone", ".hermes", "state.db"
+    )
     store.close()
 
 

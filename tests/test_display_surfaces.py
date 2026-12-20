@@ -50,7 +50,7 @@ TUI_WIDGET_PATH = ROOT / "tui" / "skill-router.mjs"
 
 NODE = shutil.which("node")
 
-DEFAULT_RECORD_PATH = os.path.expanduser(DEFAULTS["suggestionsPath"])
+DEFAULT_RECORD_PATH = os.path.normpath(os.path.expanduser(DEFAULTS["suggestionsPath"]))
 NAMESPACE = "/api/plugins/hermes-skill-router"
 
 RECORD = {
@@ -871,6 +871,7 @@ def run_node_driver(tmp_path: Path, driver: str, files: dict) -> dict:
         [NODE, str(driver_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=120,
         cwd=str(tmp_path),
     )

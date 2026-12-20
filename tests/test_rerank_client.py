@@ -91,6 +91,20 @@ def test_sends_one_cohere_shaped_request_and_returns_scores_in_input_order(fake)
     }
 
 
+def test_an_optional_bearer_key_comes_from_the_named_environment_variable(fake, monkeypatch):
+    fake.answer(body=rerank_body([1.0]))
+    monkeypatch.setenv("HSR_TEST_RERANK_KEY", "secret-token")
+    cfg = make_config(fake, rerankApiKeyEnv="HSR_TEST_RERANK_KEY")
+    assert rerank(cfg, "run the tests", ["doc a"]) == [1.0]
+    assert fake.requests[0].header("Authorization") == "Bearer secret-token"
+
+
+def test_no_authorization_header_is_sent_by_default(fake):
+    fake.answer(body=rerank_body([1.0]))
+    assert rerank(make_config(fake), "run the tests", ["doc a"]) == [1.0]
+    assert fake.requests[0].header("Authorization") is None
+
+
 def test_the_outgoing_documents_carry_the_reference_prefix_and_name_dash_description(fake):
     fake.answer(body=rerank_body([0.4, 0.6]))
     cfg = make_config(fake)

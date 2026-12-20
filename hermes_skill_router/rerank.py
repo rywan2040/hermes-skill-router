@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import urllib.error
 import urllib.request
 from typing import List, Optional, Sequence
@@ -69,10 +70,15 @@ def rerank(cfg: Config, query: str, documents: Sequence[str]) -> Optional[List[f
             "top_n": len(documents),
         }
     ).encode("utf-8")
+    headers = {"Content-Type": CONTENT_TYPE}
+    env_name = (getattr(cfg, "rerank_api_key_env", "") or "").strip()
+    key = os.environ.get(env_name, "") if env_name else ""
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
     request = urllib.request.Request(
         endpoint,
         data=body,
-        headers={"Content-Type": CONTENT_TYPE},
+        headers=headers,
         method="POST",
     )
     try:

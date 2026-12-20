@@ -2,7 +2,10 @@
 
 Run it from the checkout root::
 
-    python3 tools/setup_models.py
+    python tools/setup_models.py
+
+On Windows ``py -3 tools/setup_models.py`` or ``python tools/setup_models.py`` names the system
+interpreter; the script itself always starts the servers with ``sys.executable``.
 
 It asks where the model files should live, and the first network action happens only after
 that directory is confirmed: it downloads the files the bundled servers load, checks the two
@@ -13,7 +16,7 @@ runs on its own; it prints the manage, start and stop commands for this host and
 On Linux it installs two systemd user units: the checked-in
 ``service/hermes-skill-router-embed.service`` adapted to this checkout and this download
 directory, plus the decider unit generated from the same shape. macOS and Windows start each
-bundled server script with ``python3`` instead. Nothing in the plugin imports this module, so
+bundled server script with the running interpreter instead. Nothing in the plugin imports this module, so
 ``hermes plugins install`` can never run it by accident.
 """
 
@@ -164,8 +167,8 @@ def _fetch(model: ModelSpec, destination: Path) -> None:
         from huggingface_hub import snapshot_download
     except ImportError as error:
         raise SetupError(
-            "download: huggingface_hub is not installed; "
-            "install it with 'python3 -m pip install huggingface_hub'"
+            f"download: huggingface_hub is not installed; "
+            f"install it with '{Path(sys.executable).name} -m pip install huggingface_hub'"
         ) from error
     try:
         destination.mkdir(parents=True, exist_ok=True)
@@ -365,7 +368,7 @@ def _embed_unit_text(directory: Path) -> str:
     lines, has_model_dir = _replace_prefix(
         lines,
         "Environment=HSR_MODEL_DIR=",
-        _quoted_env("HSR_MODEL_DIR", str(directory / "bge-m3")),
+        _quoted_env("HSR_MODEL_DIR", Path(directory, "bge-m3").as_posix()),
     )
     if not (has_workdir and has_exec and has_docs and has_model_dir):
         raise SetupError(
@@ -386,7 +389,7 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory={REPO_ROOT}
-{_quoted_env("DECIDER_DIR", str(directory / "tasksource-decider-nano"))}
+{_quoted_env("DECIDER_DIR", Path(directory, "tasksource-decider-nano").as_posix())}
 Environment=DECIDER_THREADS={THREADS}
 Environment=CUDA_VISIBLE_DEVICES=
 Environment=HF_HUB_OFFLINE=1
@@ -454,7 +457,15 @@ def _spawn(
     log_handle: Any,
 ) -> subprocess.Popen:
     """Start one bundled server detached from this process, writing its output to *log_handle*."""
-    options: dict[str, Any] = {"start_new_session": True} if os.name == "posix" else {}
+    if os.name == "posix":
+        options: dict[str, Any] = {"start_new_session": True}
+    elif os.name == "nt":
+        options = {
+            "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0)
+        }
+    else:
+        options = {}
     return subprocess.Popen(
         list(command),
         cwd=str(cwd),
@@ -463,6 +474,11 @@ def _spawn(
         stderr=subprocess.STDOUT,
         **options,
     )
+
+
+def _pid_path(model: ModelSpec) -> Path:
+    """Return where the directly started server records its pid, beside its log."""
+    return _log_dir() / f"{model.log_name}.pid"
 
 
 def _start_directly(directory: Path) -> None:
@@ -483,6 +499,10 @@ def _start_directly(directory: Path) -> None:
             raise SetupError(f"start {model.role}: {error}") from error
         finally:
             handle.close()
+        try:
+            _pid_path(model).write_text(str(process.pid), encoding="utf-8")
+        except OSError:
+            pass
         print(f"Started the {model.role} as pid {process.pid}; log: {log_path}")
 
 

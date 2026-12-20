@@ -782,6 +782,7 @@ def test_analytics_run_does_not_touch_warning_state(endpoint, tmp_path, monkeypa
 
     home = tmp_path / "home"
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("HERMES_HOME", str(_hermes_home(tmp_path)))
     monkeypatch.delenv("HERMES_SKILL_ROUTER_SWITCHES_PATH", raising=False)
 

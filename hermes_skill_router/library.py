@@ -42,7 +42,7 @@ import threading
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-from . import associations, bm25
+from . import associations, bm25, translations
 from .catalog import CatalogRows
 from .config import Config
 from .fusion import (
@@ -131,17 +131,21 @@ def load_or_build(cfg: Config, rows: CatalogRows, embedder: Embedder) -> Optiona
     the channel with no ranks and warns once.
     """
     unique = _unique(rows)
+    if not unique:
+        return None
+    _maybe_warm_translations(cfg, unique)
     key = _fingerprint(unique, cfg)
     with _MEMO_LOCK:
         saved = _read_saved(cfg)
         if saved is not None and len(unique) * 2 < len(saved.names):
             _warn_refusal(cfg, len(unique), len(saved.names))
             return _with_term_index(cfg, saved, _saved_texts(cfg, saved))
-        if not unique:
-            return None
         memo = _MEMO.get(key)
         if memo is not None:
-            return memo
+            refreshed = _refresh_term_index(cfg, memo, unique)
+            if refreshed is not memo:
+                _MEMO[key] = refreshed
+            return refreshed
         if saved is not None and saved.fingerprint == key and len(saved.names) == len(unique):
             index = _warm_term_index(cfg, saved, unique)
             _MEMO[key] = index
@@ -176,10 +180,13 @@ def is_partial_view(cfg: Config, rows: CatalogRows) -> bool:
     caller that supplied its own index never asks, because only the build can
     refuse.
     """
+    unique = _unique(rows)
+    if not unique:
+        return False
     saved = _read_saved(cfg)
     if saved is None:
         return False
-    return len(_unique(rows)) * 2 < len(saved.names)
+    return len(unique) * 2 < len(saved.names)
 
 
 def will_embed(cfg: Config, rows: CatalogRows) -> bool:
@@ -364,17 +371,58 @@ def _fusion_settings(cfg: Config) -> FusionConfig:
     )
 
 
+def _bm25_text(cfg: Config, name: str, description: str) -> str:
+    """Return the BM25 document text: the embed text plus a cached Chinese description if any."""
+    text = document_text(cfg, name, description)
+    clipped = description[: cfg.max_description_chars]
+    zh = translations.lookup(cfg, name, clipped)
+    return text + "\n" + zh if zh else text
+
+
 def _text_rows(cfg: Config, unique: Sequence[Tuple[str, str]]) -> List[Tuple[str, str]]:
-    """Return the ``(name, text)`` pairs the term index indexes: the embedder's own document text."""
-    return [(name, document_text(cfg, name, description)) for name, description in unique]
+    """Return the ``(name, text)`` pairs the term index indexes: the embedder's document text."""
+    return [(name, _bm25_text(cfg, name, description)) for name, description in unique]
 
 
 def _saved_texts(cfg: Config, saved: Index) -> List[Tuple[str, str]]:
     """Return the saved index's rows in the same document text the term index was built with."""
     return [
-        (name, document_text(cfg, name, description))
+        (name, _bm25_text(cfg, name, description))
         for name, description in zip(saved.names, saved.descriptions)
     ]
+
+
+def _has_translation(cfg: Config, unique: Sequence[Tuple[str, str]]) -> bool:
+    """Whether any row already carries a cached Chinese description in its BM25 text."""
+    for name, description in unique:
+        if translations.lookup(cfg, name, description[: cfg.max_description_chars]):
+            return True
+    return False
+
+
+def _refresh_term_index(cfg: Config, index: Index, unique: Sequence[Tuple[str, str]]) -> Index:
+    """Rebuild the term index when cached translations changed its BM25 text."""
+    texts = _text_rows(cfg, unique)
+    digest = bm25.catalog_digest(texts)
+    if index.term_index is not None and index.term_index.catalog_digest == digest:
+        return index
+    if index.term_index is None and not _has_translation(cfg, unique):
+        return index
+    term_index = _build_term_index(cfg, unique)
+    if term_index is None:
+        return index
+    _write_term_index(cfg, term_index)
+    return replace(index, term_index=term_index)
+
+
+def _maybe_warm_translations(cfg: Config, unique: Sequence[Tuple[str, str]]) -> None:
+    """Start one background translation pass when configured; never raises into routing."""
+    if not translations.enabled(cfg):
+        return
+    try:
+        translations.trigger_warmup(cfg, unique)
+    except Exception:
+        logger.debug("skill index: translation warmup request raised", exc_info=True)
 
 
 def _with_term_index(
@@ -426,7 +474,7 @@ def _warm_term_index(
             return saved
         _write_term_index(cfg, term_index)
         return replace(saved, term_index=term_index)
-    return _with_term_index(cfg, saved, _text_rows(cfg, unique))
+    return _refresh_term_index(cfg, _with_term_index(cfg, saved, _text_rows(cfg, unique)), unique)
 
 
 def _build_term_index(
@@ -540,7 +588,7 @@ def _open_complete_store(
         return None
     store = _open_store(cfg)
     if store is None:
-        _request_heal(path, index)
+        _request_heal(path, index, cfg.state_db_path)
         return None
     try:
         complete = associations.is_store_complete(store)
@@ -549,7 +597,7 @@ def _open_complete_store(
         complete = False
     if not complete:
         _close_store(store)
-        _request_heal(path, index)
+        _request_heal(path, index, cfg.state_db_path)
         return None
     try:
         associations.note_store_complete(path)
@@ -558,11 +606,12 @@ def _open_complete_store(
     return store
 
 
-def _request_heal(path: str, index: Index) -> None:
+def _request_heal(path: str, index: Index, state_db_path: str = "") -> None:
     """Ask for one background heal of *path*, never raising into the routing pass."""
     try:
         associations.request_heal(
             path,
+            state_db_path=state_db_path.strip() or None,
             catalog=[associations.CatalogSkill(name) for name in index.names],
         )
     except Exception:  # the heal is best effort; the turn's channels do not wait for it

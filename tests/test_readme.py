@@ -146,7 +146,7 @@ def test_the_documentation_documents_the_cap_default_paths_and_opening_rule() ->
     assert "Every suggestion carries its name, its description and the absolute read path" in prose, (
         "the documentation does not state the fields each suggestion carries"
     )
-    assert "both name the loader tools `skill_view` and `skills_list`" in prose, (
+    assert "both name the tools that reach a skill: `skill_view`, `skills_list`, and" in prose, (
         "the documentation does not carry the loader-tool line"
     )
     assert "A request whose messages carry no earlier block is the window's opening block" in prose, (

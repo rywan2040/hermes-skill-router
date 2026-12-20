@@ -62,8 +62,8 @@ from .select import Suggestion
 
 logger = logging.getLogger(__name__)
 
-#: The tools that load a skill. Both stay registered on the host, and both headers name them.
-LOADER_TOOLS = ("skill_view", "skills_list")
+#: The tools that reach a skill. All stay registered on the host, and both headers name them.
+LOADER_TOOLS = ("skill_view", "skills_list", "skill_router_search")
 
 #: Fixed header of a normal-turn block. The rewrite recognises its own block by the shared first line.
 #: That first line is deliberately not the removed ``## Skills`` heading: the stripped request must
@@ -76,8 +76,9 @@ HEADER = (
     "follow its instructions: skills carry API endpoints, tool-specific commands, conventions and "
     "pitfalls that outperform a general approach, so load one rather than guess, and load one that "
     "defines how a task should be done here even when you already know the basics. Call skills_list "
-    "when none of these fits, to see every skill available. Only proceed without loading a skill if "
-    "genuinely none are relevant."
+    "when none of these fits, to see every skill available, and call "
+    "skill_router_search(query) to rank the rest of the catalog against one query when the "
+    "catalog is large. Only proceed without loading a skill if genuinely none are relevant."
 )
 
 #: Fixed header for a block that replaced the single-query catalog prose. It keeps the restriction
@@ -90,7 +91,9 @@ ONE_SHOT_HEADER = (
     "tool's commands, or a project's conventions. Do not load general process skills (testing, "
     "debugging, review methodology) for work you already know how to do, and do not create or "
     "edit skills: this is a one-shot run with no later session to reuse them. Call skills_list "
-    "when none of these fits, to see every skill available."
+    "when none of these fits, to see every skill available, and call "
+    "skill_router_search(query) to rank the rest of the catalog against one query when the "
+    "catalog is large."
 )
 
 #: The create/edit clause the no-create one-shot header carries, and the clause the opt-in

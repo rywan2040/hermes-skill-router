@@ -77,6 +77,20 @@ def test_sends_one_openai_shaped_request_and_returns_its_vectors(fake):
     }
 
 
+def test_an_optional_bearer_key_comes_from_the_named_environment_variable(fake, monkeypatch):
+    fake.answer(body=embeddings_body([[1.0]]))
+    monkeypatch.setenv("HSR_TEST_EMBED_KEY", "secret-token")
+    cfg = make_config(fake, embedApiKeyEnv="HSR_TEST_EMBED_KEY")
+    assert embed_texts(cfg, ["a"]) == [[1.0]]
+    assert fake.requests[0].header("Authorization") == "Bearer secret-token"
+
+
+def test_no_authorization_header_is_sent_by_default(fake):
+    fake.answer(body=embeddings_body([[1.0]]))
+    assert embed_texts(make_config(fake), ["a"]) == [[1.0]]
+    assert fake.requests[0].header("Authorization") is None
+
+
 def test_the_endpoint_path_is_appended_to_the_base_url(fake):
     fake.answer(body=embeddings_body([[1.0]]))
 

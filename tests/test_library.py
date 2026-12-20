@@ -986,7 +986,7 @@ def test_an_untrusted_cache_is_not_a_saved_list_and_logs_no_refusal(
     assert refusal_warnings(caplog) == []
 
 
-def test_an_empty_catalog_is_refused_only_by_a_direct_library_call(monkeypatch, tmp_path, caplog):
+def test_an_empty_catalog_returns_none_instead_of_the_saved_index(monkeypatch, tmp_path, caplog):
     cfg = make_config(tmp_path)
     saved = load_or_build(cfg, rows_of(6, prefix="saved"), CountingEmbedder())
     monkeypatch.setattr(library_module, "_MEMO", {})
@@ -996,10 +996,9 @@ def test_an_empty_catalog_is_refused_only_by_a_direct_library_call(monkeypatch, 
         refused = load_or_build(cfg, CatalogRows(), embedder)
 
     assert embedder.calls == 0
-    assert refused.names == saved.names
-    warnings = refusal_warnings(caplog)
-    assert len(warnings) == 1
-    assert "0 skills" in warnings[0] and "6-entry" in warnings[0]
+    assert refused is None, "an empty catalog must not fall back to the saved index"
+    assert saved is not None
+    assert refusal_warnings(caplog) == []
 
 
 def test_cached_row_count_reports_the_saved_list_and_zero_without_one(tmp_path):

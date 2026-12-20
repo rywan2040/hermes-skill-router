@@ -55,7 +55,6 @@ from __future__ import annotations
 
 import argparse
 import errno
-import fcntl
 import hashlib
 import json
 import logging
@@ -68,6 +67,11 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+try:
+    from . import _filelock
+except ImportError:  # pragma: no cover - run as a bare script
+    import _filelock  # type: ignore[no-redef]
 
 logger = logging.getLogger(__name__)
 
@@ -188,7 +192,7 @@ AUTOMATION_SOURCES = frozenset({"kanban", "cron", "oneshot"})
 SUBAGENT_SOURCES = frozenset({"subagent"})
 
 #: The path segment that marks a file inside a skill's ``references/`` directory.
-REFERENCE_SEGMENT = "/references/"
+REFERENCE_SEGMENT = os.sep + "references" + os.sep
 
 #: One condition of the gate, in the order the design lists them.
 GATE_CONDITIONS: Tuple[str, ...] = (
@@ -747,9 +751,44 @@ def association_db_path_for(index_cache_path: str) -> str:
 
 
 def default_state_db_path(home: Optional[str] = None) -> str:
-    """Return the Hermes session store path this module reads."""
-    root = os.path.expanduser(home if home is not None else "~")
-    return os.path.join(root, HERMES_STATE_DB)
+    """Return the Hermes session store path this module reads.
+
+    An explicit *home* keeps the historical ``<home>/.hermes/state.db`` meaning. Without it the
+    order is ``HERMES_STATE_DB``, then ``HERMES_HOME`` (a profile home keeps its own
+    ``state.db``; a base home honours ``HERMES_PROFILE`` or an existing base ``state.db``),
+    then the historical ``~/.hermes/state.db``.
+    """
+    if home is not None:
+        root = os.path.expanduser(home)
+        return os.path.join(root, HERMES_STATE_DB)
+    explicit = os.environ.get("HERMES_STATE_DB")
+    if explicit and explicit.strip():
+        return os.path.expanduser(explicit.strip())
+    configured = os.environ.get("HERMES_HOME")
+    if configured and configured.strip():
+        root = os.path.expanduser(configured.strip())
+        profile = os.environ.get("HERMES_PROFILE")
+        if profile and profile.strip():
+            return os.path.join(root, "profiles", profile.strip(), "state.db")
+        if os.path.basename(os.path.dirname(os.path.normpath(root))).lower() == "profiles":
+            return os.path.join(root, "state.db")
+        candidate = os.path.join(root, "state.db")
+        if os.path.exists(candidate):
+            return candidate
+        profiles = os.path.join(root, "profiles")
+        try:
+            found = [
+                os.path.join(profiles, name, "state.db")
+                for name in sorted(os.listdir(profiles))
+                if os.path.exists(os.path.join(profiles, name, "state.db"))
+            ]
+        except OSError:
+            found = []
+        if len(found) == 1:
+            return found[0]
+        return candidate
+    legacy = os.path.expanduser("~")
+    return os.path.join(legacy, HERMES_STATE_DB)
 
 
 def open_store(
@@ -1011,24 +1050,22 @@ def _acquire_migration_lock(path: str) -> Any:
     """
     lock_path = _migration_lock_path(path)
     try:
-        handle = open(lock_path, "a+")
+        handle = open(lock_path, "a+b")
     except OSError as error:
         raise AssociationStoreError(
             f"associations: cannot open {path}: migration lock {lock_path}: {error}"
         ) from error
     deadline = time.monotonic() + max(0, MIGRATION_LOCK_TIMEOUT_MS) / 1000.0
     while True:
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if _filelock.try_lock(handle):
             return handle
-        except OSError:
-            if time.monotonic() >= deadline:
-                handle.close()
-                raise AssociationStoreError(
-                    f"associations: {path} is locked: another opener holds the "
-                    "migration lock"
-                ) from None
-            time.sleep(0.01)
+        if time.monotonic() >= deadline:
+            handle.close()
+            raise AssociationStoreError(
+                f"associations: {path} is locked: another opener holds the "
+                "migration lock"
+            ) from None
+        time.sleep(0.01)
 
 
 def _with_migration_lock(path: str, work: Callable[[], None]) -> None:
@@ -1037,10 +1074,7 @@ def _with_migration_lock(path: str, work: Callable[[], None]) -> None:
     try:
         work()
     finally:
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        except OSError:
-            pass
+        _filelock.unlock(handle)
         handle.close()
 
 
@@ -2215,8 +2249,9 @@ class _Resolver:
             self._by_name.setdefault(skill.name, resolved)
             if skill.path:
                 path = os.path.normpath(skill.path)
-                self._by_path.setdefault(path, resolved)
-                self._by_dir.setdefault(os.path.dirname(path), resolved)
+                key = os.path.normcase(path)
+                self._by_path.setdefault(key, resolved)
+                self._by_dir.setdefault(os.path.dirname(key), resolved)
 
     def by_name(self, name: str) -> Optional[Tuple[str, str]]:
         """Return the identity a skill name resolves to, or ``None``."""
@@ -2234,17 +2269,18 @@ class _Resolver:
         second. The catalog and the store both answer, in that order.
         """
         normalised = os.path.normpath(path)
-        hit = self._by_path.get(normalised)
+        lookup = os.path.normcase(normalised)
+        hit = self._by_path.get(lookup)
         if hit is not None:
             return hit
-        directory = os.path.dirname(normalised)
+        directory = os.path.dirname(lookup)
         hit = self._by_dir.get(directory)
         if hit is not None:
             return hit
         row = resolve_skill_path(self._store, path)
         if row is not None:
             return (row.name, row.path)
-        parent = os.path.basename(directory)
+        parent = os.path.basename(os.path.dirname(normalised))
         return self.by_name(parent) if parent else None
 
     def by_reference_path(self, path: str) -> Optional[Tuple[str, str]]:
@@ -2257,13 +2293,14 @@ class _Resolver:
         without appending when its directory lookup misses.
         """
         normalised = os.path.normpath(path)
-        head, segment, _tail = normalised.rpartition(REFERENCE_SEGMENT)
+        lookup = os.path.normcase(normalised)
+        head, segment, _tail = lookup.rpartition(REFERENCE_SEGMENT)
         if not head or not segment:
             return None
         hit = self._by_dir.get(head)
         if hit is not None:
             return hit
-        name = os.path.basename(head)
+        name = os.path.basename(normalised.rpartition(REFERENCE_SEGMENT)[0])
         return self.by_name(name) if name else None
 
 
@@ -3260,9 +3297,11 @@ def _read_file_pending(arguments: Any) -> Optional[Dict[str, Any]]:
     file_path = arguments.get("file_path") or arguments.get("path")
     if not isinstance(file_path, str) or not file_path:
         return None
-    if file_path.endswith("/SKILL.md"):
+    normalised = os.path.normpath(file_path)
+    parts = [part.casefold() for part in normalised.split(os.sep) if part]
+    if parts and parts[-1] == "skill.md":
         kind = "read_file"
-    elif REFERENCE_SEGMENT in file_path:
+    elif "references" in parts[:-1]:
         kind = "read_reference"
     else:
         return None

@@ -39,6 +39,10 @@ config_schema:
     type: str
     default: "bge-m3"
     description: "model field sent to the embeddings endpoint."
+  embedApiKeyEnv:
+    type: str
+    default: ""
+    description: "Name of the environment variable holding an optional bearer key for the embeddings endpoint. Empty sends no Authorization header."
   embedTimeoutMs:
     type: int
     default: 6000
@@ -57,6 +61,10 @@ config_schema:
     type: str
     default: "tasksource-decider-nano"
     description: "model field sent to the rerank endpoint."
+  rerankApiKeyEnv:
+    type: str
+    default: ""
+    description: "Name of the environment variable holding an optional bearer key for the rerank endpoint. Empty sends no Authorization header."
   rerankProvider:
     type: str
     default: "cohere"
@@ -150,6 +158,42 @@ config_schema:
     type: str
     default: ""
     description: "Association store file; empty puts associations.db beside cachePath, and nowhere when cachePath is empty."
+  stateDbPath:
+    type: str
+    default: ""
+    description: "Hermes session store file to read for learned associations. Empty resolves HERMES_STATE_DB, then HERMES_HOME and the legacy ~/.hermes path."
+  translationBaseUrl:
+    type: str
+    default: ""
+    description: "Optional OpenAI-compatible chat endpoint root for warming Chinese skill descriptions. Empty disables warmup; cached translations are still read."
+  translationPath:
+    type: str
+    default: "/v1/chat/completions"
+    description: "Endpoint path appended to translationBaseUrl."
+  translationModel:
+    type: str
+    default: "tencent/Hunyuan-MT-7B"
+    description: "model field sent to the translation endpoint and part of each cache key."
+  translationApiKeyEnv:
+    type: str
+    default: "AIKUN_API_KEY"
+    description: "Name of the environment variable holding the translation endpoint's bearer key. The key itself is never stored in configuration."
+  translationCachePath:
+    type: str
+    default: ""
+    description: "Translation cache JSON file. Empty puts translations.json beside cachePath when cachePath is set."
+  translationTimeoutMs:
+    type: int
+    default: 10000
+    minimum: 100
+    maximum: 60000
+    description: "Per-request translation timeout in milliseconds (100..60000)."
+  translationMaxPerTurn:
+    type: int
+    default: 8
+    minimum: 0
+    maximum: 100
+    description: "Most descriptions one background warmup pass translates (0..100; 0 disables warmup)."
   showSuggestions:
     type: bool
     default: true

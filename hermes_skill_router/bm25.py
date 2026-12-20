@@ -45,7 +45,7 @@ BM25_B = 0.75
 TERM_INDEX_FILENAME = "bm25.json"
 
 #: The persisted file schema. A different version means a different scoring rule.
-TERM_INDEX_VERSION = 1
+TERM_INDEX_VERSION = 2
 
 #: Short English stopword list: function words that carry no skill vocabulary. Single-character
 #: words are absent on purpose, because the two-character floor already removes them.
@@ -83,33 +83,71 @@ class TermIndex:
     payload_digest: str
 
 
+def _is_cjk(character: str) -> bool:
+    """Return whether *character* is a Han ideograph covered by the CJK n-gram rules."""
+    point = ord(character)
+    return (
+        0x3400 <= point <= 0x4DBF
+        or 0x4E00 <= point <= 0x9FFF
+        or 0xF900 <= point <= 0xFAFF
+        or 0x20000 <= point <= 0x2A6DF
+        or 0x2A700 <= point <= 0x2B73F
+        or 0x2B740 <= point <= 0x2B81F
+        or 0x2B820 <= point <= 0x2CEAF
+        or 0x2CEB0 <= point <= 0x2EBEF
+        or 0x30000 <= point <= 0x3134F
+    )
+
+
+def _cjk_terms(run: str) -> List[str]:
+    """Return the terms of one CJK run: overlapping bigrams plus the full run when long enough."""
+    if len(run) < 2:
+        return []
+    terms = [run[index : index + 2] for index in range(len(run) - 1)]
+    if len(run) >= 3:
+        terms.append(run)
+    return terms
+
+
 def tokenise(text: Any) -> List[str]:
     """Return the terms of *text*: lowercased, split on non-alphanumerics, no stemming.
 
-    A token shorter than two characters and a token in :data:`STOPWORDS` is dropped. A value that is
-    not a string has no terms.
+    An ASCII or other non-CJK alphanumeric token shorter than two characters and a token in
+    :data:`STOPWORDS` is dropped. A CJK run of two or more characters contributes its overlapping
+    bigrams and, at three or more characters, the full run too, so unspaced Chinese matches without
+    a word segmenter. A value that is not a string has no terms.
     """
     if not isinstance(text, str):
         return []
     tokens: List[str] = []
     current: List[str] = []
+    cjk: List[str] = []
+
+    def flush_word() -> None:
+        if current:
+            token = "".join(current)
+            current.clear()
+            if len(token) >= 2 and token not in STOPWORDS:
+                tokens.append(token)
+
+    def flush_cjk() -> None:
+        if cjk:
+            tokens.extend(_cjk_terms("".join(cjk)))
+            cjk.clear()
+
     for character in text.lower():
+        if _is_cjk(character):
+            flush_word()
+            cjk.append(character)
+            continue
+        flush_cjk()
         if character.isalnum():
             current.append(character)
-            continue
-        if current:
-            tokens.append("".join(current))
-            current = []
-    if current:
-        tokens.append("".join(current))
-    kept: List[str] = []
-    for token in tokens:
-        if len(token) < 2:
-            continue
-        if token in STOPWORDS:
-            continue
-        kept.append(token)
-    return kept
+        else:
+            flush_word()
+    flush_cjk()
+    flush_word()
+    return tokens
 
 
 def catalog_digest(rows: Sequence[Document]) -> str:

@@ -723,6 +723,7 @@ def test_both_empty_paths_deliver_the_warning_through_the_middleware(
     The ``enabled`` switch is untouched instead (D2): no delivery, no file.
     """
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.delenv("HERMES_SKILL_ROUTER_SWITCHES_PATH", raising=False)
     settings = settings_for(endpoints, tmp_path / "suggestions.json")
     settings[switch] = False

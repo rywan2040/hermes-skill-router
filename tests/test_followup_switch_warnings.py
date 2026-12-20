@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -546,6 +547,7 @@ def test_empty_cache_path_suppresses_via_default_location(
     """Round 3 P2: cachePath='' still suppresses once per value, across restart."""
     monkeypatch.delenv("HERMES_SKILL_ROUTER_SWITCHES_PATH", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     settings = {"showSuggestions": False, "cachePath": "", "suggestionsPath": ""}
     with caplog.at_level(logging.WARNING, logger="hermes_skill_router.config"):
         first = load(settings)
@@ -746,6 +748,14 @@ def test_many_fix_rebreak_cycles_replayed_stale_acks_never_consume(
             caplog.clear()
 
 
+
+def _mp_context():
+    """Return a process context with a start method this platform actually provides."""
+    import multiprocessing
+
+    methods = multiprocessing.get_all_start_methods()
+    return multiprocessing.get_context("fork" if "fork" in methods else "spawn")
+
 def _first_use_load_worker(settings, cache_path, suggestions_path, barrier):
     """Run one load in a child process, released with the other process."""
     barrier.wait(timeout=20)
@@ -762,7 +772,7 @@ def _run_two_first_use_processes(worker, *args_per_process):
     """Run two child processes released together; fail if either stalls."""
     import multiprocessing
 
-    ctx = multiprocessing.get_context("fork")
+    ctx = _mp_context()
     barrier = ctx.Barrier(2)
     children = [
         ctx.Process(target=worker, args=(*args_per_process[i], barrier))
@@ -808,7 +818,7 @@ def test_cross_process_first_use_state_lock_serializes(tmp_path, precreate, monk
     if precreate:
         absent.mkdir(parents=True)
     path = str(absent / "config-switches.json")
-    ctx = multiprocessing.get_context("fork")
+    ctx = _mp_context()
     ready = ctx.Event()
     release = ctx.Event()
     entered = ctx.Event()
@@ -982,6 +992,7 @@ def _competitor_fix_rebreak_worker(cache_path, suggestions_path, switch, other, 
     )
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory-lock ENOENT race; Windows uses a named mutex")
 def test_first_use_healthy_load_cannot_clobber_competitor_generation(
     tmp_path, monkeypatch
 ):
@@ -1002,7 +1013,7 @@ def test_first_use_healthy_load_cannot_clobber_competitor_generation(
     monkeypatch.delenv("HERMES_SKILL_ROUTER_TRAPS_PATH", raising=False)
     import multiprocessing
 
-    ctx = multiprocessing.get_context("fork")
+    ctx = _mp_context()
     absent = tmp_path / "absent-first-use"
     cache_path = str(absent / "index.json")
     suggestions_path = str(absent / "suggestions.json")
@@ -1050,6 +1061,7 @@ def test_first_use_healthy_load_cannot_clobber_competitor_generation(
     ), "the stale ack must not suppress the current delivery"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory-lock ENOENT race; Windows uses a named mutex")
 def test_first_use_healthy_load_shared_trap_directory(tmp_path, monkeypatch):
     """Round 8 F2: the same race with traps and switches sharing a directory.
 
@@ -1064,7 +1076,7 @@ def test_first_use_healthy_load_shared_trap_directory(tmp_path, monkeypatch):
     monkeypatch.delenv("HERMES_SKILL_ROUTER_TRAPS_PATH", raising=False)
     import multiprocessing
 
-    ctx = multiprocessing.get_context("fork")
+    ctx = _mp_context()
     absent = tmp_path / "absent-shared"
     cache_path = str(absent / "index.json")
     suggestions_path = str(absent / "suggestions.json")

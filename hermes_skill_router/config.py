@@ -60,8 +60,13 @@ from urllib.parse import urlsplit
 
 try:
     import fcntl
-except ImportError:  # non-POSIX platforms: the thread lock below still serializes
+except ImportError:  # non-POSIX platforms: a named mutex below still serializes
     fcntl = None  # type: ignore[assignment]
+
+try:
+    from . import _filelock
+except ImportError:  # pragma: no cover - imported as a bare module
+    import _filelock  # type: ignore[no-redef]
 
 logger = logging.getLogger(__name__)
 
@@ -124,10 +129,14 @@ _SPECS: Tuple[_Spec, ...] = (
     _Spec("embedBaseUrl", "embed_base_url", "url", "http://127.0.0.1:8012"),
     _Spec("embedPath", "embed_path", "path", "/v1/embeddings"),
     _Spec("embedModelId", "embed_model_id", "text", "bge-m3"),
+    # Empty sends no Authorization header; otherwise the named environment variable holds the key.
+    _Spec("embedApiKeyEnv", "embed_api_key_env", "text", ""),
     _Spec("embedTimeoutMs", "embed_timeout_ms", "int", 6000, 100, 60000),
     _Spec("rerankBaseUrl", "rerank_base_url", "url", "http://127.0.0.1:8010"),
     _Spec("rerankPath", "rerank_path", "path", "/v1/rerank"),
     _Spec("rerankModel", "rerank_model", "text", "tasksource-decider-nano"),
+    # Empty sends no Authorization header; otherwise the named environment variable holds the key.
+    _Spec("rerankApiKeyEnv", "rerank_api_key_env", "text", ""),
     _Spec("rerankProvider", "rerank_provider", "provider", "cohere"),
     _Spec("documentPrefix", "document_prefix", "text", DOCUMENT_PREFIX),
     _Spec("deferredSkills", "deferred_skills", "name_list", ()),
@@ -155,6 +164,16 @@ _SPECS: Tuple[_Spec, ...] = (
     _Spec("cachePath", "cache_path", "file_path", "~/.cache/hermes-skill-router/index.json"),
     # Empty puts associations.db beside cachePath, and nowhere when cachePath is empty.
     _Spec("associationDbPath", "association_db_path", "file_path", ""),
+    # Empty resolves HERMES_STATE_DB, then HERMES_HOME and the legacy ~/.hermes path.
+    _Spec("stateDbPath", "state_db_path", "file_path", ""),
+    # Empty base URL disables warmup; the cache still supplies any translations already present.
+    _Spec("translationBaseUrl", "translation_base_url", "url", ""),
+    _Spec("translationPath", "translation_path", "path", "/v1/chat/completions"),
+    _Spec("translationModel", "translation_model", "text", "tencent/Hunyuan-MT-7B"),
+    _Spec("translationApiKeyEnv", "translation_api_key_env", "text", "AIKUN_API_KEY"),
+    _Spec("translationCachePath", "translation_cache_path", "file_path", ""),
+    _Spec("translationTimeoutMs", "translation_timeout_ms", "int", 10000, 100, 60000),
+    _Spec("translationMaxPerTurn", "translation_max_per_turn", "int", 8, 0, 100),
     _Spec("showSuggestions", "show_suggestions", "bool", True),
     _Spec(
         "suggestionsPath",
@@ -222,10 +241,12 @@ class Config:
     embed_base_url: str
     embed_path: str
     embed_model_id: str
+    embed_api_key_env: str
     embed_timeout_ms: int
     rerank_base_url: str
     rerank_path: str
     rerank_model: str
+    rerank_api_key_env: str
     rerank_provider: str
     rerank_timeout_ms: int
     routing_timeout_ms: int
@@ -241,6 +262,14 @@ class Config:
     max_description_chars: int
     cache_path: str
     association_db_path: str
+    state_db_path: str
+    translation_base_url: str
+    translation_path: str
+    translation_model: str
+    translation_api_key_env: str
+    translation_cache_path: str
+    translation_timeout_ms: int
+    translation_max_per_turn: int
     health_check_ms: int
     show_suggestions: bool
     suggestions_path: str
@@ -399,8 +428,8 @@ def _coerce(spec: _Spec, value: Any, notes: list[str]) -> Any:
             return spec.default
         return value
     if kind == "text":
-        if isinstance(value, str) and value.strip():
-            return value
+        if isinstance(value, str) and (value.strip() or spec.default == ""):
+            return value if spec.default != "" else value.strip()
         return _invalid(spec, value, notes)
     if kind == "path":
         if isinstance(value, str) and value.strip().startswith("/"):
@@ -438,6 +467,8 @@ def _coerce(spec: _Spec, value: Any, notes: list[str]) -> Any:
             return value.strip().lower()
         return _invalid(spec, value, notes)
     if kind == "url":
+        if isinstance(value, str) and not value.strip() and spec.default == "":
+            return ""
         if is_safe_base_url(value):
             return value.strip().rstrip("/")
         notes.append(
@@ -658,22 +689,23 @@ def _state_lock(path: Optional[str], create_dir: bool = False) -> Iterator[bool]
 
     The cross-process lock is an advisory ``fcntl.flock`` on the state
     file's directory, on the directory fd so the lock leaves no lock
-    file behind (a healthy load must create no file). Advisory means
-    only processes that take this lock are mutually excluded; nothing
-    else enforces it. The flock is blocking with no timeout: a
-    contender waits until the holder releases it. This directory has
-    no other flock consumer today: the association store's migration
-    lock is a file lock on ``<store>.migration.lock``, a different
-    path, so the two locks never contend. When the directory cannot
-    be opened or locked (read-only directory, non-POSIX platform,
-    or a directory that cannot be created, see below), the
-    transaction proceeds under the thread lock alone: state
-    persistence is fail-open by design, and a lost lock must never
-    cost the request. That fail-open is the documented condition:
-    below it, only the process-local thread lock serializes, and
-    concurrent processes may interleave. Re-entrant calls on the
-    same thread re-use the locks already held instead of
-    re-acquiring them.
+    file behind (a healthy load must create no file). On Windows a
+    named kernel mutex keyed by that directory replaces it, so the same
+    no-file rule holds and the OS releases the lock if a holder dies.
+    Advisory means only processes that take this lock are mutually
+    excluded; nothing else enforces it. The lock is blocking with no
+    timeout: a contender waits until the holder releases it. This
+    directory has no other lock consumer today: the association store's
+    migration lock is a file lock on ``<store>.migration.lock``, a
+    different path, so the two locks never contend. When the directory
+    cannot be opened or locked (read-only directory, missing backend,
+    or a directory that cannot be created, see below), the transaction
+    proceeds under the thread lock alone: state persistence is
+    fail-open by design, and a lost lock must never cost the request.
+    That fail-open is the documented condition: below it, only the
+    process-local thread lock serializes, and concurrent processes may
+    interleave. Re-entrant calls on the same thread re-use the locks
+    already held instead of re-acquiring them.
 
     First use: when *create_dir* is set (write-producing callers:
     a load/fix that persists, an ack, a trap-note union), the
@@ -705,32 +737,42 @@ def _state_lock(path: Optional[str], create_dir: bool = False) -> Iterator[bool]
     _SWITCH_LOCK_LOCAL.depth = 1
     _SWITCH_LOCK_LOCAL.flock_held = False
     fd = None
+    mutex = None
     try:
-        if path is not None and fcntl is not None:
+        if path is not None:
             directory = os.path.dirname(path) or "."
             if create_dir:
                 try:
                     os.makedirs(directory, exist_ok=True)
                 except OSError:
-                    # Documented fail-open: the open/flock below will
-                    # also fail, and the transaction runs under the
-                    # thread lock alone.
+                    # Documented fail-open: the lock below will also fail,
+                    # and the transaction runs under the thread lock alone.
                     pass
-            try:
-                fd = os.open(directory, os.O_RDONLY)
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                _SWITCH_LOCK_LOCAL.flock_held = True
-            except OSError:
-                if fd is not None:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                fd = None
+            if fcntl is not None:
+                try:
+                    fd = os.open(directory, os.O_RDONLY)
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    _SWITCH_LOCK_LOCAL.flock_held = True
+                except OSError:
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    fd = None
+            elif _filelock.mutex_supported():
+                try:
+                    key = "state:" + os.path.normcase(os.path.abspath(directory))
+                    mutex = _filelock.acquire_mutex(key)
+                    _SWITCH_LOCK_LOCAL.flock_held = True
+                except OSError:
+                    mutex = None
         yield _SWITCH_LOCK_LOCAL.flock_held
     finally:
         _SWITCH_LOCK_LOCAL.depth = 0
         _SWITCH_LOCK_LOCAL.flock_held = False
+        if mutex is not None:
+            _filelock.release_mutex(mutex)
         if fd is not None:
             try:
                 if fcntl is not None:

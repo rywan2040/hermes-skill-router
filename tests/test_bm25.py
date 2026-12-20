@@ -64,7 +64,14 @@ def test_one_short_stopword_list_is_dropped_and_nothing_is_stemmed():
 
 
 def test_non_latin_terms_are_kept():
-    assert tokenise("café 日本語") == ["café", "日本語"]
+    assert tokenise("café 日本語") == ["café", "日本", "本語", "日本語"]
+
+
+def test_cjk_runs_emit_overlapping_bigrams_and_the_full_run():
+    assert tokenise("中文检索") == ["中文", "文检", "检索", "中文检索"]
+    assert tokenise("中文") == ["中文"]
+    assert tokenise("PDF转换") == ["pdf", "转换"]
+    assert tokenise("代码，审查") == ["代码", "审查"]
 
 
 def test_a_non_string_has_no_terms():
@@ -75,7 +82,7 @@ def test_a_non_string_has_no_terms():
 def test_the_constants_and_file_name_are_pinned():
     assert (BM25_K1, BM25_B) == (1.2, 0.75)
     assert TERM_INDEX_FILENAME == "bm25.json"
-    assert TERM_INDEX_VERSION == 1
+    assert TERM_INDEX_VERSION == 2
 
 
 # ---------------------------------------------------------------------------

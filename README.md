@@ -89,14 +89,16 @@ You can also fill it by hand. Run `python3 -m hermes_skill_router.associations -
 4. Download and start both model servers. Run the setup script from the checkout root:
 
    ```bash
-   python3 tools/setup_models.py
+   python tools/setup_models.py
    ```
+
+   On POSIX systems use `python3 tools/setup_models.py`.
 
    It asks where to download the two model files, then downloads, pin-checks and starts the
    bundled embeddings server for BGE-M3 and the bundled decider rerank server for
    `tasksource-decider-nano`. On Linux it installs two systemd user units and prints the
-   manage, start and stop commands; on macOS and Windows it starts both servers with
-   `python3` and prints the same three commands. It never runs automatically, and it changes
+   manage, start and stop commands; on macOS and Windows it starts both servers with the
+   running Python interpreter and prints the same three commands. It never runs automatically, and it changes
    no plugin setting.
 
    The servers answer `POST /v1/embeddings` and `GET /health` on `127.0.0.1:8012`, and

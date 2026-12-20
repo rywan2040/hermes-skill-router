@@ -188,7 +188,7 @@ uses the normal header:
 
 ```
 Skills routed for this request
-These are the skills that may help; the rest of the catalog is not listed. Scan them before replying. If one matches or is even partially relevant, load it with skill_view(name) and follow its instructions: skills carry API endpoints, tool-specific commands, conventions and pitfalls that outperform a general approach, so load one rather than guess, and load one that defines how a task should be done here even when you already know the basics. Call skills_list when none of these fits, to see every skill available. Only proceed without loading a skill if genuinely none are relevant.
+These are the skills that may help; the rest of the catalog is not listed. Scan them before replying. If one matches or is even partially relevant, load it with skill_view(name) and follow its instructions: skills carry API endpoints, tool-specific commands, conventions and pitfalls that outperform a general approach, so load one rather than guess, and load one that defines how a task should be done here even when you already know the basics. Call skills_list when none of these fits, to see every skill available, and call skill_router_search(query) to rank the rest of the catalog against one query when the catalog is large. Only proceed without loading a skill if genuinely none are relevant.
 ```
 
 A one-shot session uses the one-shot header instead, because its catalog prose carries the
@@ -196,14 +196,15 @@ single-query restriction:
 
 ```
 Skills routed for this request
-These are the skills that may help; the rest of the catalog is not listed. Load one with skill_view(name) only when it carries domain knowledge you lack for this task: an API, a tool's commands, or a project's conventions. Do not load general process skills (testing, debugging, review methodology) for work you already know how to do, and do not create or edit skills: this is a one-shot run with no later session to reuse them. Call skills_list when none of these fits, to see every skill available.
+These are the skills that may help; the rest of the catalog is not listed. Load one with skill_view(name) only when it carries domain knowledge you lack for this task: an API, a tool's commands, or a project's conventions. Do not load general process skills (testing, debugging, review methodology) for work you already know how to do, and do not create or edit skills: this is a one-shot run with no later session to reuse them. Call skills_list when none of these fits, to see every skill available, and call skill_router_search(query) to rank the rest of the catalog against one query when the catalog is large.
 ```
 
 The one-shot header keeps that restriction: do not load general process skills for work you already
 know, and do not create or edit skills, because a one-shot run has no later session to reuse them.
 The normal header invites a load for any partially relevant skill. Both headers carry the skill-use
 guidance the removed prose provided, including the call to `skills_list` when none of the suggestions
-fits, and both name the loader tools `skill_view` and `skills_list`.
+fits, and both name the tools that reach a skill: `skill_view`, `skills_list`, and
+`skill_router_search`.
 
 Below the header the block carries the selected suggestions, best first. Every suggestion carries its
 name, its description and the absolute read path the host lookup resolved. A request whose messages
@@ -428,10 +429,12 @@ partition is computed per request from the catalog rows.
 | `embedBaseUrl` | `http://127.0.0.1:8012` | http for a loopback host only, https elsewhere, no credentials, query or fragment | Embeddings endpoint root. A rejected value falls back to the default with one warning. |
 | `embedPath` | `/v1/embeddings` | path starting with `/` | Path appended to `embedBaseUrl`. |
 | `embedModelId` | `bge-m3` | non-empty string | `model` field sent to the embeddings endpoint. Part of the index fingerprint, so a change rebuilds the cache. |
+| `embedApiKeyEnv` | empty | non-empty env var name, or empty | Name of the environment variable holding an optional bearer key for the embeddings endpoint. Empty sends no Authorization header. |
 | `embedTimeoutMs` | `6000` | 100..60000 | Per-request embeddings timeout. Each index-build chunk of at most 16 texts gets its own budget. |
 | `rerankBaseUrl` | `http://127.0.0.1:8010` | http for a loopback host only, https elsewhere, no credentials, query or fragment | Rerank endpoint root. A rejected value falls back to the default with one warning. |
 | `rerankPath` | `/v1/rerank` | path starting with `/` | Path appended to `rerankBaseUrl`. |
 | `rerankModel` | `tasksource-decider-nano` | non-empty string | `model` field sent to the rerank endpoint. |
+| `rerankApiKeyEnv` | empty | non-empty env var name, or empty | Name of the environment variable holding an optional bearer key for the rerank endpoint. Empty sends no Authorization header. |
 | `rerankProvider` | `cohere` | `cohere` | Request and response shape. Cohere is the only implemented provider. |
 | `documentPrefix` | `This skill supplies a procedure, tool, or domain-specific instructions that the agent would actually need to carry out the current task correctly. Skill: ` | non-empty string | Exact text before `<name> - <description>` in a rerank document. The default matches the format the shared rerank service parses. |
 | `deferredSkills` | empty | list of skill names | Routable skills. Empty means every non-eager skill is routable; a non-empty list restricts routing to the named skills and lists the rest. |
@@ -451,6 +454,14 @@ partition is computed per request from the catalog rows.
 | `maxDescriptionChars` | `400` | 3..4000 | Description characters kept per row, in the block and the embedding text. Part of the index fingerprint. |
 | `cachePath` | `~/.cache/hermes-skill-router/index.json` | path, empty disables persistence | Persisted index. Empty means each process builds its own index and keeps it in memory, and the term index and read-path map are not kept either. A routed catalog with fewer than half the rows of this file is refused and the file is kept, so remove it to force a rebuild. The term index (`bm25.json`) and the read-path map (`paths.json`, or `paths.<digest>.json` once the host reports its skill roots) sit beside it. |
 | `associationDbPath` | empty | path, empty means beside the index | Association store file. Empty puts `associations.db` beside `cachePath`; with `cachePath` also empty, the store is not opened. A missing or unreadable store contributes no association ranks with one warning. |
+| `stateDbPath` | empty | path, empty resolves HERMES_STATE_DB, then HERMES_HOME | Hermes session store read by the association backfill. Empty resolves `HERMES_STATE_DB`, then `HERMES_HOME/state.db` (or `HERMES_HOME/profiles/<profile>/state.db`), then `~/.hermes/state.db`. A missing store leaves the association channel off. |
+| `translationBaseUrl` | empty | optional loopback http or https root | Optional OpenAI-compatible chat endpoint used by the background BM25 description warmup. Empty disables warmup; cached translations are still read. |
+| `translationPath` | `/v1/chat/completions` | path starting with `/` | Path appended to `translationBaseUrl`. |
+| `translationModel` | `tencent/Hunyuan-MT-7B` | non-empty string | `model` field sent to the translation endpoint and part of each cache key. |
+| `translationApiKeyEnv` | `AIKUN_API_KEY` | non-empty string | Name of the environment variable holding the bearer key for translation requests. The key itself is never stored in configuration. |
+| `translationCachePath` | empty | path, empty puts `translations.json` beside `cachePath` | Translation cache JSON. The main path only reads it; warmup writes it atomically. |
+| `translationTimeoutMs` | `10000` | 100..60000 | Per-request timeout for one background translation call. |
+| `translationMaxPerTurn` | `8` | 0..100 | Most descriptions one background warmup pass translates. Zero disables warmup. |
 | `showSuggestions` | `true` | boolean | Let the display read the last suggestion names. False stops the record and removes an existing one. |
 | `suggestionsPath` | `~/.cache/hermes-skill-router/suggestions.json` | path, empty disables the record | Display record both surfaces read. Names only, never request text. |
 | `healthCheckMs` | `60000` | 0..3600000 | Minimum gap between probes of an endpoint that failed. Zero probes every request. |

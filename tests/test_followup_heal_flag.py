@@ -614,13 +614,14 @@ def test_a_contender_that_cannot_get_the_lock_is_refused_by_name(tmp_path, monke
     path = tmp_path / "locked.db"
     _v1_file(path)
     monkeypatch.setattr(associations_module, "MIGRATION_LOCK_TIMEOUT_MS", 0)
-    with open(associations_module._migration_lock_path(str(path)), "a+") as handle:
-        import fcntl
-
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    handle = open(associations_module._migration_lock_path(str(path)), "a+b")
+    try:
+        assert associations_module._filelock.try_lock(handle), "the test holder must take the lock"
         with pytest.raises(associations_module.AssociationStoreError, match="locked"):
             associations_module.open_store(str(path))
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        associations_module._filelock.unlock(handle)
+        handle.close()
 
 
 def test_two_first_opens_of_an_absent_file_serialize(tmp_path, monkeypatch):
@@ -631,7 +632,7 @@ def test_two_first_opens_of_an_absent_file_serialize(tmp_path, monkeypatch):
 
     def slow_fresh(conn):
         real_fresh(conn)
-        gate.wait(5.0)
+        gate.wait(3.0)
 
     monkeypatch.setattr(associations_module, "_phase_one_fresh_ddl", slow_fresh)
     created: list = []
