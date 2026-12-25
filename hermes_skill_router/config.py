@@ -299,6 +299,8 @@ def is_safe_base_url(value: Any) -> bool:
     try:
         parts = urlsplit(value.strip())
         host = parts.hostname
+        # Accessing .port validates syntax and the supported 0..65535 range.
+        parts.port
     except ValueError:
         return False
     if parts.scheme not in ("http", "https"):
@@ -380,7 +382,11 @@ def _redact_value(value: Any) -> Any:
 
 def _shown(value: Any) -> str:
     """Return a repr of *value* that is safe to put in a log line."""
-    return repr(_redact_value(value))
+    try:
+        return repr(_redact_value(value))
+    except ValueError:
+        # Python limits the decimal representation of very large integers.
+        return "<unprintable value>"
 
 
 def _invalid(spec: _Spec, value: Any, notes: list[str]) -> Any:
@@ -413,20 +419,16 @@ def _coerce(spec: _Spec, value: Any, notes: list[str]) -> Any:
     if kind in ("int", "float"):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return _invalid(spec, value, notes)
-        if kind == "int":
-            if isinstance(value, float):
-                if not value.is_integer():
-                    return _invalid(spec, value, notes)
-                value = int(value)
-        else:
-            value = float(value)
+        if kind == "int" and isinstance(value, float) and not value.is_integer():
+            return _invalid(spec, value, notes)
+        # Check the original number before converting a potentially unbounded integer.
         if not (spec.lower <= value <= spec.upper):  # type: ignore[operator]
             notes.append(
                 f"{spec.key}: {_shown(value)} is outside {spec.lower}..{spec.upper}; "
                 f"using default {_shown(spec.default)}"
             )
             return spec.default
-        return value
+        return int(value) if kind == "int" else float(value)
     if kind == "text":
         if isinstance(value, str) and (value.strip() or spec.default == ""):
             return value if spec.default != "" else value.strip()
@@ -1111,8 +1113,8 @@ def report_notes(notes: Optional[Sequence[str]]) -> None:
         logger.warning("hermes-skill-router config: %s", note)
 
 
-def load(raw: Optional[Mapping[str, Any]] = None) -> Config:
-    """Return a :class:`Config` for *raw*, applying defaults, bounds and notes. Never raises."""
+def load(raw: Optional[Mapping[str, Any]] = None, *, read_only: bool = False) -> Config:
+    """Apply defaults and bounds. Read-only consumers skip warning delivery and persistence."""
     notes: list[str] = []
     if raw is None:
         settings: Mapping[str, Any] = {}
@@ -1129,6 +1131,8 @@ def load(raw: Optional[Mapping[str, Any]] = None) -> Config:
         if key not in DEFAULTS:
             name = _redact_url(key) if isinstance(key, str) else _shown(key)
             notes.append(f"{name}: unknown config key ignored")
+    if read_only:
+        return Config(notes=tuple(notes), **values)
     report_notes(notes)
     suggestions = values.get("suggestions_path", "")
     trap_notes = _pending_trap_notes(notes, suggestions)
@@ -1156,4 +1160,12 @@ def read_settings(ctx: Any) -> dict[str, Any]:
             raw[key] = ctx.get_config(key, default)
         except Exception:
             raw[key] = default
+    # The host's per-plugin settings mapping is the only surface that can
+    # expose keys unknown to this version; keep them so load() can warn.
+    try:
+        settings = getattr(ctx, "settings", None)
+        if isinstance(settings, Mapping):
+            raw.update((key, value) for key, value in settings.items() if key not in DEFAULTS)
+    except Exception:
+        pass
     return raw

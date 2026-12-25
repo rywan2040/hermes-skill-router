@@ -261,6 +261,14 @@ def test_out_of_bounds_falls_back_to_the_default_with_a_note(key, bad):
     assert key in cfg.notes[0]
 
 
+@pytest.mark.parametrize("key,exponent", [("cutoff", 400), ("cutoff", 5000), ("shortlistSize", 5000)])
+def test_oversized_integer_falls_back_with_a_note(key, exponent):
+    cfg = load({key: 10**exponent, "maxSuggestions": 4})
+    assert getattr(cfg, FIELD_BY_KEY[key]) == SPEC_DEFAULTS[key]
+    assert cfg.max_suggestions == 4
+    assert len(cfg.notes) == 1 and key in cfg.notes[0]
+
+
 def test_in_bounds_values_are_kept():
     cfg = load(
         {
@@ -316,6 +324,20 @@ def test_unknown_key_is_ignored_with_a_note_naming_it():
     assert cfg.shortlist_size == 50
 
 
+def test_read_settings_preserves_unknown_keys_from_plugin_settings():
+    class Context:
+        settings = {"enabled": True, "futureSetting": "kept for validation"}
+
+        def get_config(self, key, default=None):
+            return self.settings.get(key, default)
+
+    raw = config_module.read_settings(Context())
+
+    assert raw["futureSetting"] == "kept for validation"
+    cfg = load(raw)
+    assert any("futureSetting: unknown config key ignored" == note for note in cfg.notes)
+
+
 @pytest.mark.parametrize(
     "url",
     [
@@ -327,6 +349,10 @@ def test_unknown_key_is_ignored_with_a_note_naming_it():
         "http://127.0.0.1:8012?key=value",
         "http://127.0.0.1:8012#fragment",
         "https://embed.example.com/?key=value",
+        "https://embed.example.com:invalid",
+        "https://embed.example.com:65536",
+        "https://embed.example.com:99999",
+        "https://embed.example.com:-1",
     ],
 )
 def test_is_safe_base_url_rejects_unsafe_roots(url):

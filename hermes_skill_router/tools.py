@@ -189,7 +189,7 @@ def _write_record(cfg: Any, outcome: SearchOutcome, session_id: str) -> None:
             note = previous.get("note")
             if isinstance(note, str):
                 carried = note
-        record(
+        written = record(
             cfg,
             status=ROUTED,
             origin=SEARCH,
@@ -197,8 +197,20 @@ def _write_record(cfg: Any, outcome: SearchOutcome, session_id: str) -> None:
             session_id=session_id,
             note=carried,
         )
+        if written is not None:
+            _broadcast()
     except Exception:
         logger.debug("skill search: the display record failed", exc_info=True)
+
+
+def _broadcast() -> None:
+    """Announce a newly written search record so the desktop pane refreshes, best effort."""
+    try:
+        from hermes_cli.plugin_events import broadcast_plugin_event
+
+        broadcast_plugin_event("hermes-skill-router", "suggestions.updated", {"turn_id": ""})
+    except Exception:
+        logger.debug("skill search: the suggestion event failed", exc_info=True)
 
 
 def _answer(outcome: SearchOutcome) -> str:

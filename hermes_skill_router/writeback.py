@@ -20,12 +20,16 @@ prompt shape, else ``normal``. Every origin is store-only.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
 import os
+import tempfile
 import threading
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+import time
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger("hermes_skill_router.writeback")
 
@@ -121,19 +125,147 @@ def _empty_store() -> Dict[str, Any]:
     return {"windows": {}}
 
 
+#: How long one writer waits for the cross-process store lock before skipping the update.
+#: A holder only runs a short JSON read-modify-write, so a waited-out lock means the holder
+#: is stuck; skipping the update keeps the request path bounded without risking lost updates.
+STORE_LOCK_WAIT_S = 5.0
+
+#: Poll interval between non-blocking lock attempts on Windows.
+STORE_LOCK_POLL_S = 0.05
+
+#: The errno values ``msvcrt.locking`` reports for a region another handle holds.
+_LOCK_CONTENTION_ERRNOS = frozenset({errno.EACCES, errno.EAGAIN, errno.EDEADLK})
+
+#: Attempts at one atomic store replace and the pause between them: on Windows a reader
+#: holding the store open makes ``os.replace`` fail with ``PermissionError``, and readers
+#: open the file for a few milliseconds, so a short retry rides the collision out.
+REPLACE_ATTEMPTS = 5
+REPLACE_RETRY_S = 0.02
+
+
+def _lock_windows_byte(handle: Any) -> bool:
+    """Take the one-byte lock at offset 0 of *handle*, waiting a bounded time; False if not held."""
+    import msvcrt
+
+    deadline = time.monotonic() + STORE_LOCK_WAIT_S
+    while True:
+        try:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError as exc:
+            if exc.errno not in _LOCK_CONTENTION_ERRNOS:
+                logger.debug(
+                    "hermes-skill-router writeback: store lock failed; skipping update: %r", exc
+                )
+                return False
+            if time.monotonic() >= deadline:
+                logger.debug(
+                    "hermes-skill-router writeback: store lock wait timed out; skipping update"
+                )
+                return False
+            time.sleep(STORE_LOCK_POLL_S)
+
+
+@contextmanager
+def _store_lock(cache_path: Any) -> Iterator[bool]:
+    """Serialize store read-modify-write operations across OS processes, best effort.
+
+    The lock is one advisory byte on ``<store>.lock``. Contention is retried for a bounded
+    time. A hard lock error, an unopenable lock file or a spent wait skips this store update,
+    since writing without the cross-process lock can overwrite another process' newer state.
+    Callers take this lock before the in-process lock, so waiting here never holds a lock another
+    thread needs.
+    """
+    path = store_path(cache_path)
+    if path is None:
+        yield False
+        return
+    lock_path = path + ".lock"
+    directory = os.path.dirname(lock_path)
+    try:
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        handle = open(lock_path, "a+b")
+    except OSError:
+        logger.debug(
+            "hermes-skill-router writeback: store lock open failed; skipping update", exc_info=True
+        )
+        yield False
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            locked = _lock_windows_byte(handle)
+            try:
+                yield locked
+            finally:
+                if locked:
+                    try:
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        logger.debug(
+                            "hermes-skill-router writeback: store unlock failed", exc_info=True
+                        )
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield True
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
 def _read_store(cache_path: Any) -> Dict[str, Any]:
-    """Return the parsed store, or an empty store on any read/parse failure."""
+    """Readers can fall back to an empty view when the store is unavailable."""
+    try:
+        return _read_store_for_update(cache_path)
+    except (OSError, ValueError):
+        return _empty_store()
+
+
+def _read_store_for_update(cache_path: Any) -> Dict[str, Any]:
+    """Only create an empty store when absent. Other failures abort the update."""
     path = store_path(cache_path)
     if path is None:
         return _empty_store()
-    try:
-        with open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError):
-        return _empty_store()
+    data: Any = None
+    for attempt in range(REPLACE_ATTEMPTS):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                data = json.load(handle)
+            break
+        except FileNotFoundError:
+            return _empty_store()
+        except PermissionError:
+            # A Windows writer replacing the store can make a reader's open fail briefly.
+            if os.name != "nt" or attempt == REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(REPLACE_RETRY_S)
     if not isinstance(data, dict) or not isinstance(data.get("windows"), dict):
-        return _empty_store()
+        raise ValueError("invalid writeback store")
     return data
+
+
+def _replace_store(tmp: str, path: str) -> None:
+    """Atomically replace *path* with *tmp*, retrying briefly on a Windows sharing violation."""
+    for attempt in range(REPLACE_ATTEMPTS):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(REPLACE_RETRY_S)
 
 
 def _write_store(cache_path: Any, store: Dict[str, Any]) -> bool:
@@ -145,10 +277,18 @@ def _write_store(cache_path: Any, store: Dict[str, Any]) -> bool:
         directory = os.path.dirname(path)
         if directory:
             os.makedirs(directory, exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(store, handle, sort_keys=True)
-        os.replace(tmp, path)
+        fd, tmp = tempfile.mkstemp(
+            prefix=os.path.basename(path) + ".", suffix=".tmp", dir=directory or "."
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(store, handle, sort_keys=True)
+            _replace_store(tmp, path)
+        finally:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
         return True
     except OSError:
         logger.debug("hermes-skill-router writeback: store write failed", exc_info=True)
@@ -186,10 +326,13 @@ def mark_stripped(session_id: str, cache_path: Any) -> None:
         _STRIPPED_FALLBACK.add((store_path(cache_path), session_id))
     _record_path(session_id, cache_path)
     try:
-        with _STRIPPED_LOCK:
-            store = _read_store(cache_path)
-            _window(store, session_id)["stripped"] = True
-            _write_store(cache_path, store)
+        with _store_lock(cache_path) as locked:
+            if not locked:
+                return
+            with _STRIPPED_LOCK:
+                store = _read_store_for_update(cache_path)
+                _window(store, session_id)["stripped"] = True
+                _write_store(cache_path, store)
     except Exception:
         logger.debug("hermes-skill-router writeback: mark stripped failed", exc_info=True)
 
@@ -305,31 +448,29 @@ def admit_block(
         return True
     _record_path(session_id, cache_path)
     try:
-        # One lock owns the whole read-modify-write: every writer in this process
-        # reads the store, appends its block and publishes before the next writer
-        # starts, so a concurrent admit cannot overwrite a block just admitted.
-        # The shared path + ".tmp" is safe for the same reason: one writer uses it
-        # at a time.
-        with _STRIPPED_LOCK:
-            store = _read_store(cache_path)
-            window = _window(store, session_id)
-            gen = int(window["generation"])
-            digest = block_hash(block)
-            if _already_stored(window, origin, digest):
-                return True
-            window["blocks"].append(
-                {
-                    "block": block,
-                    "names": [name for name in names if isinstance(name, str)],
-                    "insert_index": int(insert_index),
-                    "origin": origin,
-                    "generation": gen,
-                    "hash": digest,
-                }
-            )
-            if not _write_store(cache_path, store):
-                window["blocks"].pop()
+        with _store_lock(cache_path) as locked:
+            if not locked:
                 return False
+            with _STRIPPED_LOCK:
+                store = _read_store_for_update(cache_path)
+                window = _window(store, session_id)
+                gen = int(window["generation"])
+                digest = block_hash(block)
+                if _already_stored(window, origin, digest):
+                    return True
+                window["blocks"].append(
+                    {
+                        "block": block,
+                        "names": [name for name in names if isinstance(name, str)],
+                        "insert_index": int(insert_index),
+                        "origin": origin,
+                        "generation": gen,
+                        "hash": digest,
+                    }
+                )
+                if not _write_store(cache_path, store):
+                    window["blocks"].pop()
+                    return False
         return True
     except Exception:
         logger.debug("hermes-skill-router writeback: admit failed", exc_info=True)
@@ -363,18 +504,20 @@ def expire_window(session_id: str, cache_path: Any) -> None:
 
 def _expire_at(session_id: str, cache_path: Any) -> None:
     """Expire the window for *session_id* in the store at *cache_path*."""
-    with _STRIPPED_LOCK:
-        _STRIPPED_FALLBACK.discard((store_path(cache_path), session_id))
     try:
-        with _STRIPPED_LOCK:
-            store = _read_store(cache_path)
-            if session_id not in store.get("windows", {}):
+        with _store_lock(cache_path) as locked:
+            if not locked:
                 return
-            window = _window(store, session_id)
-            window["generation"] = int(window["generation"]) + 1
-            window["blocks"] = []
-            window["stripped"] = False
-            _write_store(cache_path, store)
+            with _STRIPPED_LOCK:
+                _STRIPPED_FALLBACK.discard((store_path(cache_path), session_id))
+                store = _read_store_for_update(cache_path)
+                if session_id not in store.get("windows", {}):
+                    return
+                window = _window(store, session_id)
+                window["generation"] = int(window["generation"]) + 1
+                window["blocks"] = []
+                window["stripped"] = False
+                _write_store(cache_path, store)
     except Exception:
         logger.debug("hermes-skill-router writeback: expire failed", exc_info=True)
 
@@ -387,11 +530,14 @@ def forget_session_ids(session_id: str, cache_path: Any) -> None:
             _STRIPPED_FALLBACK.discard((store_path(candidate), session_id))
     for candidate in paths:
         try:
-            with _STRIPPED_LOCK:
-                store = _read_store(candidate)
-                if session_id not in store.get("windows", {}):
+            with _store_lock(candidate) as locked:
+                if not locked:
                     continue
-                store["windows"].pop(session_id, None)
-                _write_store(candidate, store)
+                with _STRIPPED_LOCK:
+                    store = _read_store_for_update(candidate)
+                    if session_id not in store.get("windows", {}):
+                        continue
+                    store["windows"].pop(session_id, None)
+                    _write_store(candidate, store)
         except Exception:
             logger.debug("hermes-skill-router writeback: forget failed", exc_info=True)

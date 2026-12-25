@@ -60,6 +60,23 @@ def embeddings_body(vectors, model="bge-m3"):
     }
 
 
+@pytest.mark.parametrize("indices", [(1, 0), (0, 0), (0, 2), (False, 1), (0, None)])
+def test_inconsistent_embedding_indices_fail_the_whole_batch(fake, indices):
+    body = embeddings_body([[1.0], [2.0]])
+    for row, index in zip(body["data"], indices):
+        if index is None:
+            del row["index"]
+        else:
+            row["index"] = index
+    fake.answer(body=body)
+    assert embed_texts(make_config(fake), ["a", "b"]) is None
+
+
+def test_unindexed_embedding_response_keeps_input_order(fake):
+    fake.answer(body={"data": [{"embedding": [1.0]}, {"embedding": [2.0]}]})
+    assert embed_texts(make_config(fake), ["a", "b"]) == [[1.0], [2.0]]
+
+
 def test_sends_one_openai_shaped_request_and_returns_its_vectors(fake):
     fake.answer(body=embeddings_body([[1.0, 0.0], [0.0, 1.0]]))
 
@@ -185,6 +202,13 @@ def test_an_unusable_body_returns_none(fake, body):
     fake.answer(body=body)
 
     assert embed_texts(make_config(fake), ["a", "b"]) is None
+
+
+@pytest.mark.parametrize("non_finite", [float("nan"), float("inf"), float("-inf"), 10**400])
+def test_non_finite_embedding_values_are_rejected(fake, non_finite):
+    fake.answer(body=embeddings_body([[1.0, non_finite]]))
+
+    assert embed_texts(make_config(fake), ["a"]) is None
 
 
 def test_a_body_that_is_not_json_returns_none(fake):

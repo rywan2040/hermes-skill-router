@@ -47,6 +47,148 @@ def _host_paths(monkeypatch):
     monkeypatch.setattr(router_module, "skill_path", lambda name: f"/skills/{name}/SKILL.md")
 
 
+def test_subset_rebuild_preserves_bm25_translation_text(tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)
+    original_build = search_module.bm25.build_term_index
+    captured = {}
+
+    def build_term_index(rows):
+        captured["rows"] = rows
+        return original_build(rows)
+
+    monkeypatch.setattr(search_module.bm25, "build_term_index", build_term_index)
+    monkeypatch.setattr(
+        search_module,
+        "_bm25_text",
+        lambda _cfg, name, description: f"{name}\n{description}\n中文翻译",
+        raising=False,
+    )
+    index = make_index()
+    index = search_module.Index(
+        names=index.names,
+        descriptions=index.descriptions,
+        vectors=index.vectors,
+        dim=index.dim,
+        fingerprint=index.fingerprint,
+        term_index=original_build(
+            [(name, f"{name}\n{description}\n中文翻译") for name, description in zip(index.names, index.descriptions)]
+        ),
+    )
+
+    select_rows(
+        cfg,
+        rows=[search_module.SearchRow("alpha", "Alpha skill"), search_module.SearchRow("gamma", "Gamma skill")],
+        query=QUERY,
+        index=index,
+        embed=FakeEmbedder(),
+        rerank=FakeReranker(),
+        resolve=lambda name: f"/skills/{name}/SKILL.md",
+    )
+
+    assert captured["rows"] == [
+        ("alpha", "alpha\nAlpha skill\n中文翻译"),
+        ("gamma", "gamma\nGamma skill\n中文翻译"),
+    ]
+
+
+def test_short_rerank_scores_fail_closed_without_dropping_candidates(tmp_path):
+    cfg = make_config(tmp_path)
+
+    ranked = search_module.rank(
+        cfg,
+        make_index(),
+        QUERY,
+        embed=FakeEmbedder(),
+        rerank=FakeReranker(scores=(0.9,)),
+    )
+
+    assert ranked.reason == RERANK_FAILED
+    assert ranked.candidates == ()
+    assert "score" in ranked.detail.lower()
+
+
+def test_query_embedding_dimension_mismatch_fails_closed(tmp_path):
+    cfg = make_config(tmp_path)
+
+    ranked = search_module.rank(
+        cfg,
+        make_index(),
+        QUERY,
+        embed=lambda _cfg, _texts: [[1.0, 0.0]],
+        rerank=FakeReranker(),
+    )
+
+    assert ranked.reason == EMBED_FAILED
+    assert "dimension" in ranked.detail.lower()
+
+
+
+def test_select_rows_never_returns_a_skill_outside_current_rows(tmp_path):
+    """A refused partial-view cache may not leak names absent from this search's catalog."""
+    cfg = make_config(tmp_path, maxSuggestions=5)
+    outcome = select_rows(
+        cfg,
+        rows=[search_module.SearchRow("alpha", "Alpha skill")],
+        query=QUERY,
+        index=make_index(),
+        embed=FakeEmbedder(),
+        rerank=FakeReranker(scores=(0.99, 0.8, 0.7)),
+        resolve=lambda name: f"/skills/{name}/SKILL.md",
+    )
+    assert [row.name for row in outcome.rows] == ["alpha"]
+
+
+def test_select_rows_degrades_when_the_index_restriction_raises(tmp_path):
+    """The restriction step is inside the never-raises contract: a malformed index answers no-index."""
+    cfg = make_config(tmp_path)
+    base = make_index()
+    broken = search_module.Index(
+        names=base.names,
+        descriptions=base.descriptions,
+        vectors=base.vectors[:2],  # one vector short: a later name's position raises IndexError
+        dim=base.dim,
+        fingerprint=base.fingerprint,
+    )
+    outcome = select_rows(
+        cfg,
+        rows=[
+            search_module.SearchRow("alpha", "Alpha skill"),
+            search_module.SearchRow("gamma", "Gamma skill"),
+        ],
+        query=QUERY,
+        index=broken,
+        embed=FakeEmbedder(),
+        rerank=FakeReranker(),
+        resolve=lambda name: f"/skills/{name}/SKILL.md",
+    )
+    assert outcome.reason == NO_INDEX
+    assert outcome.rows == ()
+
+
+def test_claim_dump_is_atomic_for_concurrent_failures():
+    """Only one concurrent first failure may claim the full-catalog dump for a window."""
+    import threading
+
+    barrier = threading.Barrier(8)
+    results = []
+    lock = threading.Lock()
+
+    def claim():
+        barrier.wait()
+        won = search_module.claim_dump("same-session")
+        with lock:
+            results.append(won)
+
+    workers = [threading.Thread(target=claim) for _ in range(8)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=5)
+    assert all(not worker.is_alive() for worker in workers)
+    assert results.count(True) == 1
+    assert results.count(False) == 7
+
+
 def _load_plugin_module():
     """Load the repository's plugin entry point as a bare module, as a test collector does."""
     name = "hermes_skill_router_plugin_under_test"
@@ -464,6 +606,32 @@ def test_a_failed_build_names_the_no_index_arm(tmp_path):
     assert outcome.rows == ()
 
 
+@pytest.mark.parametrize("bad", [10**400, float("inf"), float("nan")])
+def test_invalid_query_embedding_values_fail_closed(tmp_path, bad):
+    ranked = search_module.rank(
+        make_config(tmp_path),
+        make_index(),
+        QUERY,
+        embed=lambda cfg, texts: [[bad, 0.0, 0.0]],
+        rerank=FakeReranker(),
+    )
+    assert ranked.reason == EMBED_FAILED
+    assert ranked.candidates == ()
+
+
+@pytest.mark.parametrize("bad", [10**400, float("inf"), float("nan"), -0.1, 1.1])
+def test_invalid_rerank_scores_fail_closed(tmp_path, bad):
+    ranked = search_module.rank(
+        make_config(tmp_path),
+        make_index(),
+        QUERY,
+        embed=FakeEmbedder(),
+        rerank=lambda cfg, query, documents: [bad] * len(documents),
+    )
+    assert ranked.reason == RERANK_FAILED
+    assert ranked.candidates == ()
+
+
 def test_an_embed_failure_names_its_arm(tmp_path):
     cfg = make_config(tmp_path)
 
@@ -520,7 +688,7 @@ def test_one_deadline_covers_both_stages(tmp_path, monkeypatch):
 
     def query_vector(cfg, query, embedder, deadline):
         seen["embed"] = deadline
-        return [0.0], None
+        return [0.0, 0.0, 0.0], None
 
     def rerank_scores(cfg, query, documents, reranker, deadline):
         seen["rerank"] = deadline
@@ -541,7 +709,7 @@ def test_a_slow_rerank_cannot_outlive_the_budget(tmp_path):
 
     def slow_embed(cfg, texts):
         time.sleep(0.95)
-        return [[0.0]]
+        return [[0.0, 0.0, 0.0]]
 
     def slow_rerank(cfg, query, documents):
         time.sleep(0.2)

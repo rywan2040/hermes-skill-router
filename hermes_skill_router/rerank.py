@@ -129,8 +129,11 @@ def _scores(raw: bytes, expected: int) -> Optional[List[float]]:
         value = entry.get("relevance_score")
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return None
-        score = float(value)
-        if not math.isfinite(score):
+        try:
+            score = float(value)
+        except OverflowError:
+            return None
+        if not math.isfinite(score) or not 0.0 <= score <= 1.0:
             return None
         scores[index] = score
     if any(score is None for score in scores):

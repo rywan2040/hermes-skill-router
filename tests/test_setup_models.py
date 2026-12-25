@@ -580,6 +580,29 @@ def test_the_environment_value_survives_dollar_and_specifier_characters(
     assert _parse_systemd_env(line) == (directory / "bge-m3").as_posix()
 
 
+def test_unit_install_preserves_existing_temporary_file(tmp_path):
+    unit = tmp_path / "example.service"
+    existing = tmp_path / "example.service.tmp"
+    existing.write_text("another writer", encoding="utf-8")
+    setup._write_file(unit, "new unit")
+    assert unit.read_text(encoding="utf-8") == "new unit"
+    assert existing.read_text(encoding="utf-8") == "another writer"
+
+
+def test_failed_unit_replace_cleans_up_only_its_own_file(tmp_path, monkeypatch):
+    unit = tmp_path / "example.service"
+    unit.write_text("original", encoding="utf-8")
+
+    def refuse(source, target):
+        raise PermissionError(target)
+
+    monkeypatch.setattr(setup.os, "replace", refuse)
+    with pytest.raises(PermissionError):
+        setup._write_file(unit, "updated")
+    assert unit.read_text(encoding="utf-8") == "original"
+    assert list(tmp_path.iterdir()) == [unit]
+
+
 def test_installing_the_unit_replaces_a_symlink_without_editing_its_target(clean_home, monkeypatch, tmp_path):
     home, xdg = clean_home
     unit_dir = xdg / "systemd" / "user"

@@ -45,7 +45,7 @@ if __package__:
         read_settings,
         switch_warning_messages,
     )
-    from .hermes_skill_router.router import CHAT_COMPLETIONS, INJECTED_HEADER, rewrite
+    from .hermes_skill_router.router import CHAT_COMPLETIONS, _already_injected, rewrite
     from .hermes_skill_router.search import expire_dump, forget_session
     from .hermes_skill_router.tools import register_tools
     from .hermes_skill_router.writeback import expire_window, forget_session_ids
@@ -56,7 +56,7 @@ else:  # imported as a bare module, e.g. by a test collector walking this reposi
         read_settings,
         switch_warning_messages,
     )
-    from hermes_skill_router.router import CHAT_COMPLETIONS, INJECTED_HEADER, rewrite
+    from hermes_skill_router.router import CHAT_COMPLETIONS, _already_injected, rewrite
     from hermes_skill_router.search import expire_dump, forget_session
     from hermes_skill_router.tools import register_tools
     from hermes_skill_router.writeback import expire_window, forget_session_ids
@@ -258,8 +258,6 @@ def _carrying_switch_messages(messages: Any, switch_messages: Any) -> list:
     request as already injected on the next turn; otherwise the messages are appended at the end.
     """
     carried = list(messages)
-    if carried and isinstance(carried[-1], Mapping):
-        content = carried[-1].get("content")
-        if isinstance(content, str) and content.startswith(INJECTED_HEADER):
-            return [*carried[:-1], *switch_messages, carried[-1]]
+    if _already_injected(carried):
+        return [*carried[:-1], *switch_messages, carried[-1]]
     return [*carried, *switch_messages]

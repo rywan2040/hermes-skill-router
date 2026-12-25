@@ -126,6 +126,26 @@ def test_a_valid_but_empty_store_also_carries_the_note(tmp_path):
     assert "(empty store)" in note, f"the line must name the skip state, got {note!r}"
 
 
+def test_custom_state_database_controls_history_ranking_and_note(tmp_path, monkeypatch):
+    newest = 1_800_000_000_000
+    state = tmp_path / "configured.db"
+    store = tmp_path / "associations.db"
+    _session_store(state, newest)
+    _complete_store(store, newest)
+    monkeypatch.setenv("HERMES_STATE_DB", str(tmp_path / "missing.db"))
+    cfg = make_config(
+        tmp_path,
+        cachePath=str(tmp_path / "index.json"),
+        associationDbPath=str(store),
+        stateDbPath=str(state),
+    )
+    used = []
+    monkeypatch.setattr(associations_module, "note_store_complete", used.append)
+    assert _turn(cfg) is not None
+    assert used == [str(store)]
+    assert read(cfg)["note"] == ""
+
+
 def test_a_complete_store_writes_no_note(tmp_path, monkeypatch):
     """The acceptance half that matters for silence: a covered store adds no line."""
     newest = 1_800_000_000_000

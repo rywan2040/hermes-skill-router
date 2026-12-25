@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -628,7 +629,53 @@ def test_an_untrusted_cache_is_rebuilt(monkeypatch, tmp_path, tamper):
     assert reader.calls == 0, "the rebuilt cache was not written back"
 
 
+@pytest.mark.parametrize(
+    "bad_value",
+    [float("nan"), float("inf"), float("-inf"), 10**400],
+    ids=["nan", "positive-infinity", "negative-infinity", "integer-overflow"],
+)
+def test_a_cache_with_non_finite_vector_values_is_rebuilt(monkeypatch, tmp_path, bad_value):
+    cfg = make_config(tmp_path)
+    routed = split().routed
+    built = load_or_build(cfg, routed, CountingEmbedder())
+    cache_file = tmp_path / "index.json"
+    data = json.loads(cache_file.read_text(encoding="utf-8"))
+    data["vectors"][0][0] = bad_value
+    cache_file.write_text(json.dumps(data), encoding="utf-8")
+
+    monkeypatch.setattr(library_module, "_MEMO", {})
+    embedder = CountingEmbedder()
+    rebuilt = load_or_build(cfg, routed, embedder)
+    assert rebuilt is not None
+
+    assert embedder.calls == 1, "a non-finite cached vector was trusted"
+    assert rebuilt.fingerprint == built.fingerprint
+    assert all(
+        math.isfinite(value) for vector in rebuilt.vectors for value in vector
+    )
+
+
+def test_a_cache_with_inconsistent_vector_dimensions_is_rebuilt(monkeypatch, tmp_path):
+    cfg = make_config(tmp_path)
+    routed = split().routed
+    built = load_or_build(cfg, routed, CountingEmbedder())
+    cache_file = tmp_path / "index.json"
+    data = json.loads(cache_file.read_text(encoding="utf-8"))
+    data["vectors"][1].append(3.0)
+    cache_file.write_text(json.dumps(data), encoding="utf-8")
+
+    monkeypatch.setattr(library_module, "_MEMO", {})
+    embedder = CountingEmbedder()
+    rebuilt = load_or_build(cfg, routed, embedder)
+    assert rebuilt is not None
+
+    assert embedder.calls == 1, "a cached vector with a different dimension was trusted"
+    assert rebuilt.fingerprint == built.fingerprint
+    assert {len(vector) for vector in rebuilt.vectors} == {rebuilt.dim}
+
+
 def test_a_corrupt_cache_file_is_rebuilt(monkeypatch, tmp_path, caplog):
+
     cfg = make_config(tmp_path)
     cache_file = tmp_path / "index.json"
     cache_file.write_text("{not json", encoding="utf-8")

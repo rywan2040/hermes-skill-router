@@ -290,6 +290,18 @@ def test_the_injection_guard_recognises_either_header_from_its_first_line():
     assert HEADER.startswith(marker + "\n")
 
 
+def test_user_quoting_header_still_routes_and_replay_is_idempotent(tmp_path, plugin_module):
+    cfg = make_config(tmp_path)
+    payload = _payload(user=router_module.INJECTED_HEADER + "\nExplain this block")
+    warning = {"role": "system", "content": "warning"}
+    assert plugin_module._carrying_switch_messages(payload["messages"], [warning])[-1] == warning
+    reranker = FakeReranker()
+    result = rewrite(payload, cfg=cfg, embed=FakeEmbedder(), rerank=reranker)
+    assert block_of(result).startswith(HEADER)
+    assert rewrite(result["request"], cfg=cfg, embed=FakeEmbedder(), rerank=reranker) is None
+    assert len(reranker.calls) == 1
+
+
 def test_an_already_injected_one_shot_block_is_left_alone(tmp_path):
     cfg = make_config(tmp_path)
     payload = _payload(variant="oneshot", extra=({"role": "system", "content": ONE_SHOT_HEADER},))
@@ -1456,6 +1468,21 @@ def seed_saved_index(cfg, index=None):
     """Write a saved index the way a previous process' cache write would have."""
     library_module._write_cache(cfg, index or make_index())
     return Path(cfg.cache_path)
+
+
+def test_saved_index_respects_new_routing_lists_before_shortlisting(tmp_path):
+    cfg = make_config(
+        tmp_path, cachePath=str(tmp_path / "index.json"), eagerSkills=["beta"],
+        deferredSkills=["alpha"], shortlistSize=1, maxSuggestions=1,
+    )
+    cache = seed_saved_index(cfg)
+    before = cache.read_bytes()
+    reranker = FakeReranker()
+    result = rewrite(_payload(), cfg=cfg, embed=FakeEmbedder(), rerank=reranker)
+    assert suggested_names(block_of(result)) == ["alpha"]
+    assert PINNED + "\n- beta:" in block_of(result)
+    assert len(reranker.calls[0][1]) == 1
+    assert cache.read_bytes() == before
 
 
 def test_a_refused_catalog_suggests_from_the_saved_list_with_a_resolved_path(tmp_path, caplog):
@@ -3047,6 +3074,9 @@ def test_writeback_store_failure_sends_no_fresh_block_never_none(tmp_path, monke
     assert result is not None, "a store failure never returns None"
     contents = [m["content"] for m in result["request"]["messages"] if isinstance(m.get("content"), str)]
     assert not any(c.startswith(HEADER) for c in contents), "no fresh block on store failure"
+    record = record_for(cfg)
+    assert record["status"] == "inert"
+    assert record["names"] == []
 
 
 def test_writeback_prefix_before_fresh_block_is_byte_identical(tmp_path):

@@ -129,6 +129,43 @@ def test_strip_removes_the_whole_skills_section():
     )
 
 
+def test_literal_close_tag_in_description_does_not_end_the_catalog_block():
+    rows = (("alpha", "Description mentions </available_skills> literally"), ("beta", "Beta skill"))
+    payload = {
+        "messages": [
+            {"role": "system", "content": STABLE + "\n\n" + _section(rows=rows) + "\n\n" + MEMORY}
+        ]
+    }
+
+    stripped, partition = strip_catalog(payload)
+
+    assert stripped["messages"][0]["content"] == STABLE + "\n\n" + MEMORY
+    assert partition is not None
+    assert partition.routed.names == ("alpha", "beta")
+    assert partition.routed.descriptions == ("Description mentions </available_skills> literally", "Beta skill")
+
+
+def test_strip_accepts_crlf_newlines():
+    content = _content().replace("\n", "\r\n")
+    payload = {"messages": [{"role": "system", "content": content}, {"role": "user", "content": "route me"}]}
+
+    stripped, partition = strip_catalog(payload)
+
+    assert partition is not None
+    assert partition.routed.names == ("alpha", "beta", "gamma", "delta", "epsilon")
+    assert stripped["messages"][0]["content"] == (STABLE + "\n\n" + MEMORY).replace("\n", "\r\n")
+
+
+def test_strip_accepts_an_indented_close_tag_with_trailing_blanks():
+    content = _content().replace("\n</available_skills>", "\n    </available_skills>  ")
+    payload = {"messages": [{"role": "system", "content": content}, {"role": "user", "content": "route me"}]}
+
+    stripped, partition = strip_catalog(payload)
+
+    assert partition is not None
+    assert stripped["messages"][0]["content"] == STABLE + "\n\n" + MEMORY
+
+
 def test_strip_removes_the_single_query_variant():
     payload = _payload(variant="oneshot")
     stripped, partition = strip_catalog(payload)
@@ -148,6 +185,16 @@ def test_the_partition_records_which_prose_the_strip_removed():
     assert oneshot.one_shot is True
     assert oneshot.kept.names == ("alpha",)
     assert not hasattr(oneshot.kept, "one_shot"), "the variant belongs on the partition"
+
+
+def test_strip_preserves_unrecognized_parenthetical_paragraph_after_section():
+    note = "(This parenthetical paragraph belongs to the next prompt part.)"
+    payload = _payload(shadowed_note="\n" + note)
+
+    stripped, partition = strip_catalog(payload)
+
+    assert partition is not None
+    assert stripped["messages"][0]["content"] == STABLE + "\n" + note + "\n\n" + MEMORY
 
 
 @pytest.mark.parametrize("variant", ["normal", "oneshot"])

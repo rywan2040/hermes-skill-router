@@ -193,6 +193,24 @@ def test_first_sight_fails_open_and_seeds(home, tmp_path):
     assert record["answered_run"] == T1 and record["candidates"] is None
 
 
+def test_first_run_keeps_full_catalog_until_next_run(home, tmp_path):
+    _, skills, watermark = home
+    cfg = _delta_cfg(tmp_path)
+    _set_last_run(skills, T1)
+    _set_usage(skills, {"old-agent": USAGE["old-agent"]})
+    assert _rewrite_cfg(cfg) is None
+    seeded = watermark.read_bytes()
+
+    _set_usage(skills, USAGE)
+    assert _rewrite_cfg(cfg) is None
+    assert watermark.read_bytes() == seeded
+
+    _set_last_run(skills, T2)
+    result = _rewrite_cfg(cfg)
+    assert "Agent-created skills (3):" in result["request"]["messages"][1]["content"]
+    assert json.loads(watermark.read_text())["watermark"] == T2
+
+
 def test_second_run_narrows_both_surfaces(home, tmp_path):
     """After seeding, the next run narrows the system block and the user list."""
     _root, skills, watermark = home
@@ -232,6 +250,66 @@ def test_second_run_narrows_both_surfaces(home, tmp_path):
     assert set(record["candidates"]) == {
         "agent-changed", "bundled-changed", "disabled-changed", "cron-agent", "never-new",
     }
+
+
+@pytest.mark.parametrize("multipart", [False, True])
+def test_only_latest_candidate_block_changes(home, tmp_path, multipart):
+    _, skills, watermark = home
+    _set_last_run(skills, T2)
+    _set_usage(skills, USAGE)
+    _seed_watermark(watermark, T1, T1)
+    suffix = "\r\n\r\nKeep these instructions.\r\n- unrelated item"
+    prompt = CURATOR_PROMPT.replace("):\n", "):\n\n").replace("\n", "\r\n") + suffix
+    image = {"type": "image_url", "image_url": {"url": "fixture"}}
+    content = [{"type": "text", "text": prompt}, image] if multipart else prompt
+    payload = _payload(content)
+    earlier = {"role": "user", "content": "Earlier request\nAgent-created skills (0):"}
+    payload["messages"].insert(1, earlier)
+    result = rewrite(payload, cfg=_delta_cfg(tmp_path), platform="curator")
+    messages = result["request"]["messages"]
+    assert messages[1] == earlier
+    actual = messages[2]["content"]
+    if multipart:
+        assert actual[1] == image
+        actual = actual[0]["text"]
+    assert actual.endswith(suffix)
+    assert "Agent-created skills (3):\r\n\r\n" in actual
+    assert "- old-agent " not in actual
+    assert "- old-agent " in str(payload["messages"][2]["content"])
+
+
+@pytest.mark.parametrize("failure", ["missing_header", "truncated", "missing_catalog", "no_match"])
+def test_failed_rewrite_preserves_watermark_for_retry(home, tmp_path, failure):
+    _, skills, watermark = home
+    _set_last_run(skills, T2)
+    _set_usage(skills, USAGE)
+    _seed_watermark(watermark, T1, T1)
+    before = watermark.read_bytes()
+    cfg = _delta_cfg(tmp_path)
+    payload = _payload()
+    if failure == "missing_header":
+        payload["messages"][1]["content"] = "Review skills."
+    elif failure == "truncated":
+        payload["messages"][1]["content"] = CURATOR_PROMPT.rsplit("\n", 1)[0]
+    elif failure == "missing_catalog":
+        payload["messages"][0]["content"] = "No catalog."
+    else:
+        payload["messages"][0]["content"] = _content((("old-agent", "Unchanged"),))
+
+    assert rewrite(payload, cfg=cfg, platform="curator") is None
+    assert watermark.read_bytes() == before
+    retry = _rewrite_cfg(cfg)
+    assert "Agent-created skills (3):" in retry["request"]["messages"][1]["content"]
+    assert json.loads(watermark.read_text())["watermark"] == T2
+
+
+def test_watermark_write_failure_keeps_full_catalog(home, tmp_path, monkeypatch):
+    _, skills, watermark = home
+    _set_last_run(skills, T2)
+    _set_usage(skills, USAGE)
+    _seed_watermark(watermark, T1, T1)
+    monkeypatch.setattr("hermes_skill_router.curator.store_watermark", lambda *args: False)
+    assert _rewrite_cfg(_delta_cfg(tmp_path)) is None
 
 
 def test_same_run_repeats_the_answer(home, tmp_path):
@@ -288,6 +366,38 @@ def test_corrupt_or_missing_state_fails_open(home, tmp_path):
     # Missing .usage.json.
     (skills / ".usage.json").unlink()
     assert _rewrite_cfg(cfg) is None
+
+
+@pytest.mark.parametrize("contents", [b"{broken", b"{}", b'{"watermark":"invalid"}'])
+def test_invalid_watermark_is_preserved(home, tmp_path, contents):
+    _, skills, watermark = home
+    _set_last_run(skills, T2)
+    _set_usage(skills, USAGE)
+    watermark.write_bytes(contents)
+    assert _rewrite_cfg(_delta_cfg(tmp_path)) is None
+    assert watermark.read_bytes() == contents
+
+
+def test_transient_watermark_read_failure_can_retry(home, tmp_path, monkeypatch):
+    from hermes_skill_router import curator
+
+    _, skills, watermark = home
+    _set_last_run(skills, T2)
+    _set_usage(skills, USAGE)
+    _seed_watermark(watermark, T1, T1)
+    before = watermark.read_bytes()
+    cfg = _delta_cfg(tmp_path)
+
+    def unavailable(path, *args, **kwargs):
+        if Path(path) == watermark:
+            raise PermissionError(path)
+        return open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(curator, "open", unavailable, raising=False)
+        assert _rewrite_cfg(cfg) is None
+    assert watermark.read_bytes() == before
+    assert _rewrite_cfg(cfg) is not None
 
 
 def test_empty_delta_fails_open(home, tmp_path):
@@ -349,3 +459,17 @@ def test_curator_rewrite_never_touches_upstream_state_files(home, tmp_path):
     assert _rewrite_cfg(_delta_cfg(tmp_path)) is not None
     assert (skills / ".curator_state").read_text() == state_before
     assert (skills / ".usage.json").read_text() == usage_before
+
+def test_watermark_write_uses_a_unique_temporary_file_and_leaves_none_behind(tmp_path, monkeypatch):
+    """The watermark write is atomic and leaves no shared temporary name behind."""
+    from hermes_skill_router import curator as curator_module
+
+    monkeypatch.delenv("HERMES_SKILL_ROUTER_CURATOR_WATERMARK", raising=False)
+    ok = curator_module.store_watermark(
+        str(tmp_path / "index.json"),
+        {"watermark": T1, "answered_run": T1, "candidates": []},
+    )
+    assert ok is True
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["curator-watermark.json"]
+    saved = json.loads((tmp_path / "curator-watermark.json").read_text(encoding="utf-8"))
+    assert saved["watermark"] == T1

@@ -37,10 +37,12 @@ import json
 import logging
 import os
 import re
+import tempfile
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, TypeVar
 
-from .catalog import CatalogRows, Partition, strip_catalog
+from .catalog import strip_catalog
+from .config import _state_lock
 from .writeback import _newest_user_text
 
 logger = logging.getLogger("hermes_skill_router.curator")
@@ -108,17 +110,27 @@ def read_watermark(cache_path: Any) -> Optional[Dict[str, Any]]:
     if path is None:
         return None
     try:
-        with open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
+        return _load_watermark(path)
     except (OSError, ValueError):
         return None
-    if not isinstance(data, dict) or not isinstance(data.get("watermark"), str):
+
+
+def _load_watermark(path: str) -> Optional[Dict[str, Any]]:
+    """Only a missing file permits the caller to initialize the watermark."""
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    if not isinstance(data, dict) or parse_time(data.get("watermark")) is None:
         return None
     return data
 
 
 def store_watermark(cache_path: Any, record: Mapping[str, Any]) -> bool:
-    """Persist *record* beside the cache. Returns ``False`` on any failure."""
+    """Persist *record* beside the cache. Returns ``False`` on any failure.
+
+    The write goes through a unique temporary file in the target directory and one
+    ``os.replace``, so two concurrent curator runs never share a temporary name and a
+    reader never sees a half-written record.
+    """
     path = watermark_path(cache_path)
     if path is None:
         return False
@@ -126,10 +138,18 @@ def store_watermark(cache_path: Any, record: Mapping[str, Any]) -> bool:
         directory = os.path.dirname(path)
         if directory:
             os.makedirs(directory, exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(record, handle, sort_keys=True)
-        os.replace(tmp, path)
+        fd, tmp = tempfile.mkstemp(
+            prefix=os.path.basename(path) + ".", suffix=".tmp", dir=directory or "."
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(record, handle, sort_keys=True)
+            os.replace(tmp, path)
+        finally:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
         return True
     except OSError:
         logger.debug("hermes-skill-router curator: watermark write failed", exc_info=True)
@@ -219,28 +239,113 @@ def filter_candidate_rows(user_text: str, allowed: set) -> Optional[str]:
     is re-rendered. A user text without the candidate header returns ``None``
     (the surface cannot be located, so the payload fails open).
     """
-    lines = user_text.splitlines()
-    header_at = None
-    for index, line in enumerate(lines):
-        if line.startswith(CANDIDATE_HEADER_PREFIX):
-            header_at = index
-            break
-    if header_at is None:
+    lines = user_text.splitlines(keepends=True)
+    headers = [i for i, line in enumerate(lines) if line.startswith(CANDIDATE_HEADER_PREFIX)]
+    if len(headers) != 1:
         return None
-    rows: List[str] = []
-    for line in lines[header_at + 1 :]:
+    header_at = headers[0]
+    header = re.fullmatch(r"Agent-created skills \((\d+)\):(\r?\n)", lines[header_at])
+    if header is None:
+        return None
+    count = int(header.group(1))
+    start = header_at + 1
+    # Hermes inserts a blank line between the header and the first row.
+    while start < len(lines) and not lines[start].strip():
+        start += 1
+    end = start + count
+    if not count or end > len(lines):
+        return None
+    rows = []
+    for line in lines[start:end]:
         match = _CANDIDATE_ROW_PATTERN.match(line)
         if match is None:
-            continue
+            return None
         if match.group("name") in allowed:
-            rows.append(line)
-    narrowed = lines[:header_at]
+            rows.append(line.rstrip("\r\n"))
+    if end < len(lines) and _CANDIDATE_ROW_PATTERN.match(lines[end]):
+        return None
+    newline = header.group(2)
+    replacement = EMPTY_CANDIDATES_TEXT
     if rows:
-        narrowed.append(f"Agent-created skills ({len(rows)}):")
-        narrowed.extend(rows)
-    else:
-        narrowed.append(EMPTY_CANDIDATES_TEXT)
-    return "\n".join(narrowed)
+        gap = "".join(lines[header_at + 1 : start])
+        replacement = f"Agent-created skills ({len(rows)}):{newline}" + gap + newline.join(rows)
+    if lines[end - 1].endswith("\n"):
+        replacement += newline
+    return "".join(lines[:header_at]) + replacement + "".join(lines[end:])
+
+
+def _narrow_user_content(content: Any, allowed: set) -> Any:
+    """Keep non-text parts intact and require one unambiguous candidate block."""
+    if isinstance(content, str):
+        return filter_candidate_rows(content, allowed)
+    if not isinstance(content, list):
+        return None
+    matches = [
+        i for i, part in enumerate(content)
+        if isinstance(part, Mapping) and isinstance(part.get("text"), str)
+        and CANDIDATE_HEADER_PREFIX in part["text"]
+    ]
+    if len(matches) != 1:
+        return None
+    index = matches[0]
+    narrowed = filter_candidate_rows(content[index]["text"], allowed)
+    if narrowed is None:
+        return None
+    parts = list(content)
+    parts[index] = {**parts[index], "text": narrowed}
+    return parts
+
+
+_Answer = TypeVar("_Answer")
+
+
+def _curator_answer(
+    messages: Any,
+    cache_path: Any,
+    home: Optional[str],
+    build: Callable[[List[str]], Optional[_Answer]],
+) -> Optional[_Answer]:
+    """Serialize selection and commit only an answer built from both prompt surfaces."""
+    if is_dry_run(messages):
+        return None
+    directory = skills_dir(home)
+    path = watermark_path(cache_path)
+    if path is None:
+        return None
+    with _state_lock(path, create_dir=True):
+        current = last_run_at(directory)
+        if current is None:
+            return None
+        try:
+            watermark = _load_watermark(path)
+        except FileNotFoundError:
+            store_watermark(
+                cache_path, {"watermark": current, "answered_run": current, "candidates": None}
+            )
+            return None
+        except (OSError, ValueError):
+            return None
+        if watermark is None:
+            return None
+        if watermark.get("answered_run") == current:
+            # A null answer records the full catalog for the entire first run.
+            cached = watermark.get("candidates")
+            if not isinstance(cached, list) or not cached:
+                return None
+            if not all(isinstance(name, str) for name in cached):
+                return None
+            return build(cached)
+        usage = load_usage(directory)
+        if usage is None:
+            return None
+        names = delta_names(usage, watermark["watermark"])
+        if not names:
+            return None
+        answer = build(names)
+        if answer is None:
+            return None
+        record = {"watermark": current, "answered_run": current, "candidates": names}
+        return answer if store_watermark(cache_path, record) else None
 
 
 def candidate_names(
@@ -253,32 +358,7 @@ def candidate_names(
     an empty delta. A non-empty, non-dry answer advances the watermark and
     caches it, so later middleware calls in the same run repeat the answer.
     """
-    if is_dry_run(messages):
-        return None
-    directory = skills_dir(home)
-    current = last_run_at(directory)
-    if current is None:
-        return None
-    watermark = read_watermark(cache_path)
-    if watermark is None:
-        store_watermark(
-            cache_path, {"watermark": current, "answered_run": current, "candidates": None}
-        )
-        return None
-    cached = watermark.get("candidates")
-    if watermark.get("answered_run") == current and isinstance(cached, list):
-        cached_names = [name for name in cached if isinstance(name, str)]
-        return cached_names or None
-    usage = load_usage(directory)
-    if usage is None:
-        return None
-    names = delta_names(usage, str(watermark["watermark"]))
-    if not names:
-        return None
-    store_watermark(
-        cache_path, {"watermark": current, "answered_run": current, "candidates": names}
-    )
-    return names
+    return _curator_answer(messages, cache_path, home, lambda names: names)
 
 
 def render_candidates(rows: Sequence[Tuple[str, str]]) -> str:
@@ -300,14 +380,16 @@ def curator_rewrite(payload: Mapping[str, Any], cfg: Any, messages: Any) -> Opti
     """
     if getattr(cfg, "curation_mode", "default_curation") != "delta_curation":
         return None
-    try:
-        names = candidate_names(messages, cfg.cache_path)
-        if not names:
+
+    def build(names: List[str]) -> Optional[Mapping[str, Any]]:
+        user_index = next((
+            i for i in reversed(range(len(messages)))
+            if isinstance(messages[i], Mapping) and messages[i].get("role") == "user"
+        ), None)
+        if user_index is None:
             return None
-        user_text = _newest_user_text(messages)
-        if user_text is None:
-            return None
-        narrowed_user = filter_candidate_rows(user_text, set(names))
+        user = messages[user_index]
+        narrowed_user = _narrow_user_content(user.get("content"), set(names))
         if narrowed_user is None:
             return None
         stripped, partition = strip_catalog(
@@ -327,19 +409,13 @@ def curator_rewrite(payload: Mapping[str, Any], cfg: Any, messages: Any) -> Opti
             return None
         rows = [(name, descriptions.get(name, "")) for name in system_names]
         block = render_candidates(rows)
-        final_messages: List[Any] = []
-        for message in stripped.get("messages") or ():
-            if (
-                isinstance(message, Mapping)
-                and message.get("role") == "user"
-                and isinstance(message.get("content"), str)
-                and CANDIDATE_HEADER_PREFIX in message["content"]
-            ):
-                final_messages.append({**message, "content": narrowed_user})
-            else:
-                final_messages.append(message)
+        final_messages = list(stripped["messages"])
+        final_messages[user_index] = {**user, "content": narrowed_user}
         final_messages.append({"role": "system", "content": block})
         return {"request": {**dict(payload), "messages": final_messages}}
+
+    try:
+        return _curator_answer(messages, cfg.cache_path, None, build)
     except Exception:
         logger.debug("hermes-skill-router curator: branch failed open", exc_info=True)
         return None

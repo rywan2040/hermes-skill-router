@@ -26,6 +26,7 @@ import hashlib
 import os
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
@@ -413,10 +414,16 @@ def _write_file(path: Path, text: str) -> None:
     The rename replaces a symlink instead of writing through it, so an existing unit link into
     this checkout is never edited by a setup run.
     """
-    temporary = path.with_name(path.name + ".tmp")
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary.write_text(text, encoding="utf-8")
-    os.replace(temporary, path)
+    temporary = tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=path.parent, prefix=path.name + ".", suffix=".tmp", delete=False
+    )
+    try:
+        with temporary:
+            temporary.write(text)
+        os.replace(temporary.name, path)
+    finally:
+        Path(temporary.name).unlink(missing_ok=True)
 
 
 def _run(command: Sequence[str], step: str) -> subprocess.CompletedProcess:

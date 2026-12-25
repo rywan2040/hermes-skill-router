@@ -62,27 +62,34 @@ def settings_from(config: Any) -> Dict[str, Any]:
     entry = entries.get(PLUGIN_ID) if isinstance(entries, Mapping) else None
     if not isinstance(entry, Mapping):
         return {}
-    for key in ("settings", "config"):
-        raw = entry.get(key)
-        if isinstance(raw, Mapping):
-            return {str(name): value for name, value in raw.items()}
-    return {}
+    settings = entry.get("settings")
+    legacy = entry.get("config")
+    merged = {str(name): value for name, value in legacy.items()} if isinstance(legacy, Mapping) else {}
+    if isinstance(settings, Mapping):
+        merged.update({str(name): value for name, value in settings.items()})
+    return merged
 
 
-def active_config() -> Mapping[str, Any]:
-    """Return the active profile's config mapping, or ``{}`` when Hermes cannot supply it."""
+def active_config() -> Optional[Mapping[str, Any]]:
+    """Distinguish an unreadable profile from an empty profile using defaults."""
     try:
         from hermes_cli.config import load_config_readonly
-
-        config = load_config_readonly()
-    except Exception:  # no config API (an older Hermes, a bare import): the defaults still answer
+    except ImportError:  # Older Hermes versions lack the config API.
         return {}
-    return config if isinstance(config, Mapping) else {}
+    try:
+        config = load_config_readonly()
+    except Exception:
+        return None
+    return config if isinstance(config, Mapping) else None
 
 
 def settings() -> Dict[str, Any]:
     """Return this plugin's settings from the active profile config."""
-    return settings_from(active_config())
+    config = active_config()
+    if config is None:
+        # An empty path disables record lookup when the profile cannot be resolved.
+        return {"suggestionsPath": ""}
+    return settings_from(config)
 
 
 def _display_module() -> Tuple[Any, Any]:
@@ -119,7 +126,7 @@ def _display_module() -> Tuple[Any, Any]:
 def configured() -> Any:
     """Return the record target this profile's settings name, every default and bound applied."""
     _, package = _display_module()
-    return package.load(settings())
+    return package.load(settings(), read_only=True)
 
 
 def answer(target: Any = None) -> Dict[str, Any]:

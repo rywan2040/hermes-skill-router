@@ -140,6 +140,17 @@ def test_the_index_round_trips_for_the_same_rows(tmp_path):
     assert score_ranks(loaded, "review store", 5)[0] == "alpha"
 
 
+def test_term_index_expands_home_for_both_writes_and_reads(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("USERPROFILE" if sys.platform == "win32" else "HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    path = "~/cache/bm25.json"
+    built = build_term_index(CATALOG, path)
+    assert (home / "cache" / "bm25.json").is_file()
+    assert load_term_index(path, CATALOG) == built
+    assert not (tmp_path / "~").exists()
+
+
 def test_a_term_index_built_from_other_rows_is_refused(tmp_path):
     path = tmp_path / "bm25.json"
     build_term_index(CATALOG, str(path))
@@ -168,6 +179,10 @@ def test_a_missing_corrupt_or_tampered_file_loads_as_none(tmp_path):
     tampered["postings"] = postings
     path.write_text(json.dumps(tampered), encoding="utf-8")
     assert load_term_index(str(path), CATALOG) is None, "an edited posting was trusted"
+
+    overflow = dict(data, average_length=10**400)
+    path.write_text(json.dumps(overflow), encoding="utf-8")
+    assert load_term_index(str(path), CATALOG) is None
 
     wrong = dict(data)
     wrong["k1"] = 1.5

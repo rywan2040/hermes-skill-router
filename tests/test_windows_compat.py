@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import errno
+import json
 import os
 import sys
 import threading
@@ -19,6 +21,7 @@ for entry in (ROOT, ROOT / "tests"):
 from hermes_skill_router import _filelock  # noqa: E402
 from hermes_skill_router import associations as associations_module  # noqa: E402
 from hermes_skill_router import config as config_module  # noqa: E402
+from hermes_skill_router import loader_records  # noqa: E402
 from hermes_skill_router import search as search_module  # noqa: E402
 from hermes_skill_router import setup_check  # noqa: E402
 from hermes_skill_router import writeback  # noqa: E402
@@ -94,6 +97,134 @@ def test_state_lock_takes_a_cross_process_lock_and_creates_no_file(tmp_path):
     assert not directory.exists()
 
 
+def test_store_lock_writes_a_nul_lock_byte_and_takes_the_lock(tmp_path):
+    if os.name != "nt":
+        pytest.skip("windows byte-lock path")
+    cache_path = str(tmp_path / "index.json")
+    with writeback._store_lock(cache_path) as locked:
+        assert locked
+    lock_file = tmp_path / "writeback-store.json.lock"
+    assert lock_file.read_bytes() == b"\0"
+
+
+def test_store_lock_gives_up_on_a_hard_lock_error(tmp_path, monkeypatch):
+    if os.name != "nt":
+        pytest.skip("windows byte-lock path")
+    import msvcrt
+
+    calls = []
+
+    def broken_locking(fd, mode, nbytes):
+        calls.append(mode)
+        raise OSError(errno.EBADF, "bad file descriptor")
+
+    monkeypatch.setattr(msvcrt, "locking", broken_locking)
+    cache_path = str(tmp_path / "index.json")
+    started = time.monotonic()
+    with writeback._store_lock(cache_path) as locked:
+        assert not locked
+    assert time.monotonic() - started < 1.0, "a hard lock error must not spin"
+    assert calls == [msvcrt.LK_NBLCK]
+    assert not writeback.admit_block(
+        "s", "block text", ["block text"], 0, writeback.ORIGIN_NORMAL, cache_path
+    )
+    assert not (tmp_path / writeback.STORE_FILENAME).exists()
+
+
+def test_store_lock_wait_is_bounded(tmp_path, monkeypatch):
+    if os.name != "nt":
+        pytest.skip("windows byte-lock path")
+    import msvcrt
+
+    monkeypatch.setattr(writeback, "STORE_LOCK_WAIT_S", 0.05)
+    monkeypatch.setattr(writeback, "STORE_LOCK_POLL_S", 0.01)
+    attempts = []
+
+    def busy_locking(fd, mode, nbytes):
+        attempts.append(mode)
+        raise OSError(errno.EACCES, "locked")
+
+    monkeypatch.setattr(msvcrt, "locking", busy_locking)
+    started = time.monotonic()
+    cache_path = str(tmp_path / "index.json")
+    with writeback._store_lock(cache_path) as locked:
+        assert not locked
+    assert time.monotonic() - started < 2.0, "the lock wait must be bounded"
+    assert len(attempts) >= 2, "contention is retried before giving up"
+    assert not writeback.admit_block(
+        "s", "block text", ["block text"], 0, writeback.ORIGIN_NORMAL, cache_path
+    )
+    assert not (tmp_path / writeback.STORE_FILENAME).exists()
+
+
+def test_store_replace_retries_a_windows_sharing_violation(tmp_path, monkeypatch):
+    if os.name != "nt":
+        pytest.skip("windows sharing-violation path")
+    target = tmp_path / "store.json"
+    tmp = tmp_path / "store.tmp"
+    target.write_text("old", encoding="utf-8")
+    tmp.write_text("new", encoding="utf-8")
+    real_replace = os.replace
+    calls = []
+
+    def flaky_replace(src, dst):
+        calls.append((src, dst))
+        if len(calls) == 1:
+            raise PermissionError(13, "sharing violation")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(writeback.os, "replace", flaky_replace)
+    writeback._replace_store(str(tmp), str(target))
+    assert len(calls) == 2
+    assert target.read_text(encoding="utf-8") == "new"
+
+
+def test_store_read_failure_never_replaces_existing_windows(tmp_path, monkeypatch):
+    cache = str(tmp_path / "index.json")
+    target = Path(writeback.store_path(cache))
+    writeback.mark_stripped("first", cache)
+    writeback.mark_stripped("second", cache)
+    before = target.read_bytes()
+    real_open = open
+
+    def deny_read(file, *args, **kwargs):
+        if str(file) == str(target):
+            raise PermissionError("sharing violation")
+        return real_open(file, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("builtins.open", deny_read)
+        patch.setattr(writeback, "REPLACE_RETRY_S", 0)
+        assert not writeback.admit_block("new", "row", [], 1, writeback.ORIGIN_NORMAL, cache)
+        writeback.mark_stripped("new", cache)
+    assert target.read_bytes() == before
+    assert writeback.admit_block("new", "row", [], 1, writeback.ORIGIN_NORMAL, cache)
+    assert set(writeback._read_store(cache)["windows"]) == {"first", "second", "new"}
+
+
+def test_store_read_retries_a_windows_sharing_violation(tmp_path, monkeypatch):
+    if os.name != "nt":
+        pytest.skip("windows sharing-violation path")
+    target = tmp_path / "writeback-store.json"
+    target.write_text(
+        json.dumps({"windows": {"s": {"generation": 0, "blocks": [], "stripped": True}}}),
+        encoding="utf-8",
+    )
+    real_open = open
+    failed = []
+
+    def flaky_open(file, *args, **kwargs):
+        if str(file) == str(target) and not failed:
+            failed.append(True)
+            raise PermissionError(13, "sharing violation")
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", flaky_open)
+    store = writeback._read_store(str(tmp_path / "index.json"))
+    assert failed == [True]
+    assert "s" in store["windows"]
+
+
 # ---------------------------------------------------------------------------
 # Path shapes
 
@@ -117,6 +248,20 @@ def test_read_file_recognition_is_case_insensitive_for_windows_paths(tmp_path):
     assert _read_file_pending({"path": "Skills/Alpha/skill.MD"})["kind"] == "read_file"
     assert _read_file_pending({"path": "Skills/Alpha/References/RULES.md"})["kind"] == "read_reference"
     assert _read_file_pending({"path": "skills/alpha/notes.md"}) is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows case-insensitive file names")
+@pytest.mark.parametrize("suffix", ["skill.MD", "REFERENCES/Notes.md"])
+def test_loaded_skill_uses_catalog_spelling_for_windows_paths(tmp_path, suffix):
+    root = tmp_path / "Skills" / "Code-Review"
+    paths = {"Code-Review": str(root / "SKILL.md")}
+    path = (root / suffix).as_posix().lower()
+    calls = [{"id": "read", "name": "read_file", "arguments": {"path": path.upper()}}]
+    results = {"read": {"content": "skill body"}}
+    assert loader_records.path_candidates(calls, paths) == ["Code-Review"]
+    assert loader_records.loaded_skills(
+        calls, results, paths, paths, {"read_file": "path"}
+    ) == ["Code-Review"]
 
 
 def test_resolver_matches_reference_and_read_paths_with_either_separator(tmp_path):
@@ -206,9 +351,10 @@ def test_state_db_path_prefers_explicit_env_and_resolves_hermes_home(tmp_path, m
     (profile_dir / "state.db").write_bytes(b"")
     monkeypatch.setenv("HERMES_HOME", str(profile_dir))
     assert Path(default_state_db_path()) == profile_dir / "state.db"
+    monkeypatch.setenv("HERMES_PROFILE", "p1")
+    assert Path(default_state_db_path()) == profile_dir / "state.db"
 
     monkeypatch.setenv("HERMES_HOME", str(base))
-    monkeypatch.setenv("HERMES_PROFILE", "p1")
     assert Path(default_state_db_path()) == profile_dir / "state.db"
 
 

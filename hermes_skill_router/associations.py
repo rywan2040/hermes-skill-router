@@ -767,11 +767,11 @@ def default_state_db_path(home: Optional[str] = None) -> str:
     configured = os.environ.get("HERMES_HOME")
     if configured and configured.strip():
         root = os.path.expanduser(configured.strip())
+        if os.path.basename(os.path.dirname(os.path.normpath(root))).lower() == "profiles":
+            return os.path.join(root, "state.db")
         profile = os.environ.get("HERMES_PROFILE")
         if profile and profile.strip():
             return os.path.join(root, "profiles", profile.strip(), "state.db")
-        if os.path.basename(os.path.dirname(os.path.normpath(root))).lower() == "profiles":
-            return os.path.join(root, "state.db")
         candidate = os.path.join(root, "state.db")
         if os.path.exists(candidate):
             return candidate

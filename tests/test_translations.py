@@ -47,6 +47,22 @@ def make_cfg(tmp_path, **overrides):
     return load(settings)
 
 
+def test_translation_limit_counts_failed_requests(tmp_path):
+    cfg = make_cfg(tmp_path, translationMaxPerTurn=1)
+    rows = [(str(i), "description") for i in range(30)]
+    calls = []
+
+    def unavailable(cfg, name, description):
+        calls.append(name)
+        raise TimeoutError
+
+    assert translations.warm_once(cfg, rows, unavailable) == 0
+    assert calls == ["0"]
+    assert translations.warm_once(cfg, rows, lambda *args: "") == 0
+    disabled = make_cfg(tmp_path, translationBaseUrl="http://localhost", translationMaxPerTurn=0)
+    assert not translations.trigger_warmup(disabled, rows, unavailable, background=False)
+
+
 def test_warm_once_caches_translations_and_skips_known_rows(tmp_path):
     cfg = make_cfg(tmp_path, translationBaseUrl="http://127.0.0.1:3000")
     calls = []
@@ -66,6 +82,144 @@ def test_warm_once_caches_translations_and_skips_known_rows(tmp_path):
     # beta failed before and is retried; alpha is served from the cache and not translated again.
     assert translations.warm_once(cfg, rows, lambda cfg, name, description: calls.append(name) or "") == 0
     assert calls == ["beta"]
+
+
+def test_switching_models_keeps_every_translation_after_restart(tmp_path):
+    first = make_cfg(tmp_path, translationModel="model-a")
+    second = make_cfg(tmp_path, translationModel="model-b")
+    path = translations.cache_path(first)
+    translations.remember(path, first.translation_model, "alpha", "desc", "first")
+    translations.remember(path, second.translation_model, "alpha", "desc", "second")
+    translations.remember(path, first.translation_model, "beta", "desc", "third")
+    translations.reset_cache()
+    translations.remember(path, second.translation_model, "beta", "desc", "fourth")
+    translations.reset_cache()
+    assert translations.lookup(first, "alpha", "desc") == "first"
+    assert translations.lookup(second, "alpha", "desc") == "second"
+    assert translations.lookup(first, "beta", "desc") == "third"
+    assert translations.lookup(second, "beta", "desc") == "fourth"
+
+
+def test_concurrent_remember_preserves_every_disk_entry(tmp_path, monkeypatch):
+    import threading
+
+    path = str(tmp_path / "translations.json")
+    model = "test-model"
+    first_save_started = threading.Event()
+    second_save_started = threading.Event()
+    release_first_save = threading.Event()
+    original_save = translations._save
+    save_calls = 0
+
+    def controlled_save(save_path, entries):
+        nonlocal save_calls
+        save_calls += 1
+        if save_calls == 1:
+            first_save_started.set()
+            assert release_first_save.wait(timeout=5)
+        else:
+            second_save_started.set()
+        original_save(save_path, entries)
+
+    monkeypatch.setattr(translations, "_save", controlled_save)
+    first = threading.Thread(
+        target=translations.remember,
+        args=(path, model, "alpha", "Alpha description", "阿尔法"),
+    )
+    second = threading.Thread(
+        target=translations.remember,
+        args=(path, model, "beta", "Beta description", "贝塔"),
+    )
+
+    first.start()
+    assert first_save_started.wait(timeout=5)
+    second.start()
+    second_save_started.wait(timeout=0.1)
+    release_first_save.set()
+    first.join(timeout=5)
+    second.join(timeout=5)
+
+    assert not first.is_alive() and not second.is_alive()
+    saved = json.loads((tmp_path / "translations.json").read_text(encoding="utf-8"))
+    assert set(saved["entries"]) == {
+        translations.key_for(model, "alpha", "Alpha description"),
+        translations.key_for(model, "beta", "Beta description"),
+    }
+
+
+def _remember_translation_process(path, name, entered):
+    import time
+
+    from hermes_skill_router import translations as module
+
+    original = module._save
+
+    def delayed_save(save_path, entries):
+        entered.set()
+        time.sleep(0.4)
+        original(save_path, entries)
+
+    module._save = delayed_save
+    module.remember(path, "process-model", name, name, "??")
+
+
+def test_concurrent_processes_merge_translation_entries(tmp_path):
+    import multiprocessing
+
+    path = str(tmp_path / "translations.json")
+    context = multiprocessing.get_context("spawn")
+    first_entered = context.Event()
+    first = context.Process(target=_remember_translation_process, args=(path, "alpha", first_entered))
+    second = context.Process(target=_remember_translation_process, args=(path, "beta", context.Event()))
+    first.start()
+    assert first_entered.wait(timeout=10)
+    second.start()
+    first.join(timeout=10)
+    second.join(timeout=10)
+    assert first.exitcode == 0 and second.exitcode == 0
+
+    saved = json.loads((tmp_path / "translations.json").read_text(encoding="utf-8"))
+    assert set(saved["entries"]) == {
+        translations.key_for("process-model", "alpha", "alpha"),
+        translations.key_for("process-model", "beta", "beta"),
+    }
+
+
+def test_lookup_answers_while_a_translation_save_is_in_flight(tmp_path, monkeypatch):
+    import threading
+
+    cfg = make_cfg(tmp_path)
+    path = translations.cache_path(cfg)
+    model = cfg.translation_model
+    translations.remember(path, model, "alpha", "Alpha description", "阿尔法")
+    save_started = threading.Event()
+    release_save = threading.Event()
+    original_save = translations._save
+
+    def slow_save(save_path, entries):
+        save_started.set()
+        assert release_save.wait(timeout=5)
+        original_save(save_path, entries)
+
+    monkeypatch.setattr(translations, "_save", slow_save)
+    writer = threading.Thread(
+        target=translations.remember,
+        args=(path, model, "beta", "Beta description", "贝塔"),
+    )
+    writer.start()
+    assert save_started.wait(timeout=5)
+    result = []
+    reader = threading.Thread(
+        target=lambda: result.append(translations.lookup(cfg, "alpha", "Alpha description"))
+    )
+    reader.start()
+    reader.join(timeout=2)
+    try:
+        assert not reader.is_alive(), "lookup must not wait for the in-flight save"
+        assert result == ["阿尔法"]
+    finally:
+        release_save.set()
+        writer.join(timeout=5)
 
 
 def test_corrupt_translation_cache_reads_as_no_translation(tmp_path):

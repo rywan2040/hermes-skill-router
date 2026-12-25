@@ -45,6 +45,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from . import associations, bm25, translations
 from .catalog import CatalogRows
 from .config import Config
+from .embed import parse_vector
 from .fusion import (
     ASSOCIATION_SUPPORT_FLOOR,
     CandidateDiagnostic,
@@ -591,7 +592,7 @@ def _open_complete_store(
         _request_heal(path, index, cfg.state_db_path)
         return None
     try:
-        complete = associations.is_store_complete(store)
+        complete = associations.is_store_complete(store, cfg.state_db_path.strip() or None)
     except Exception:  # the check never raises, but the pass must not depend on that
         logger.debug("skill index: the store completeness check raised", exc_info=True)
         complete = False
@@ -806,7 +807,11 @@ def _embed_rows(
         if vectors and len(vectors[0]) != width:
             _log_once("vector-width", "skill index: the embedder returned vectors of mixed widths")
             return None
-        vectors.extend([float(value) for value in vector] for vector in answer)
+        for vector in answer:
+            converted = parse_vector(vector)
+            if converted is None:
+                return None
+            vectors.append(converted)
     return vectors
 
 
@@ -1071,11 +1076,10 @@ def _read_saved(cfg: Config) -> Optional[Index]:
     for vector in vectors:
         if not isinstance(vector, list) or len(vector) != dim:
             return None
-        if not all(
-            isinstance(value, (int, float)) and not isinstance(value, bool) for value in vector
-        ):
+        converted = parse_vector(vector)
+        if converted is None:
             return None
-        parsed.append([float(value) for value in vector])
+        parsed.append(converted)
     return Index(
         names=list(names),
         descriptions=list(descriptions),

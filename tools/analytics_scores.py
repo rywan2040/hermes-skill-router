@@ -63,7 +63,7 @@ if str(_ROOT) not in sys.path:
 
 from hermes_skill_router import associations  # noqa: E402
 from hermes_skill_router import bm25  # noqa: E402
-from hermes_skill_router.embed import opener  # noqa: E402
+from hermes_skill_router.embed import opener, parse_embeddings  # noqa: E402
 
 #: Anomaly threshold: divergence at or above this flags a skill. Provisional.
 DIVERGENCE_THRESHOLD = 0.4
@@ -483,40 +483,11 @@ def _minmax(values: Sequence[float]) -> List[float]:
 
 
 def _parse_embeddings(raw: bytes, expected: int, url: str) -> List[List[float]]:
-    try:
-        body = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
+    vectors = parse_embeddings(raw, expected)
+    if vectors is None:
         raise EmbedError(
             f"analytics embed error: the embed endpoint {url} returned an unusable "
-            f"body: {exc}"
-        ) from exc
-    data = body.get("data") if isinstance(body, dict) else None
-    if not isinstance(data, list) or len(data) != expected:
-        raise EmbedError(
-            f"analytics embed error: the embed endpoint {url} returned "
-            f"{len(data) if isinstance(data, list) else 'no'} vectors for {expected} texts"
-        )
-    vectors: List[List[float]] = []
-    for entry in data:
-        vector = entry.get("embedding") if isinstance(entry, dict) else None
-        if not isinstance(vector, list) or not vector:
-            raise EmbedError(
-                f"analytics embed error: the embed endpoint {url} returned an "
-                "unusable vector"
-            )
-        if not all(
-            isinstance(value, (int, float)) and not isinstance(value, bool)
-            for value in vector
-        ):
-            raise EmbedError(
-                f"analytics embed error: the embed endpoint {url} returned a "
-                "non-numeric vector"
-            )
-        vectors.append([float(value) for value in vector])
-    if len({len(vector) for vector in vectors}) != 1:
-        raise EmbedError(
-            f"analytics embed error: the embed endpoint {url} returned vectors "
-            "of mixed widths"
+            f"batch for {expected} texts"
         )
     return vectors
 
@@ -566,7 +537,10 @@ def embed_texts(
             raise EmbedError(
                 f"analytics embed error: the embed endpoint {url} is unreachable: {exc}"
             ) from exc
-        vectors.extend(_parse_embeddings(raw, len(chunk), url))
+        batch = _parse_embeddings(raw, len(chunk), url)
+        if vectors and len(batch[0]) != len(vectors[0]):
+            raise EmbedError("analytics embed error: vector dimension changed between batches")
+        vectors.extend(batch)
     return vectors
 
 
@@ -629,6 +603,8 @@ def search_scores(
     index = bm25.build_term_index([(name, text) for name, text in zip(names, documents)])
     catalog_vectors = embed_texts(embed_url, documents, model, timeout_s)
     query_vectors = embed_texts(embed_url, list(queries), model, timeout_s)
+    if catalog_vectors and query_vectors and len(catalog_vectors[0]) != len(query_vectors[0]):
+        raise EmbedError("analytics embed error: query and catalog vector dimensions differ")
     per_query: List[List[float]] = []
     for query, query_vector in zip(queries, query_vectors):
         semantic = _minmax(

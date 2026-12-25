@@ -205,6 +205,28 @@ the workspace config's `embedModelId` and `embedTimeoutMs`, then to the built-in
 default where no custom config exists. The script opens the store and the session
 store read-only and never writes either.
 
+## Doctor
+
+`tools/skill_router_doctor.py` is a read-only, offline health report for the active profile and
+router cache. It checks configuration discovery, index shape and vector dimensions, BM25 and
+translation cache readability, suggestion records, and aggregate router log failures/latency. It
+separates skills excluded by the current platform and skills gated by required toolsets, tools, or
+session platforms from unexplained index gaps. Because these conditions can depend on the active
+prompt/session, it does not automatically rebuild or claim every gap is a defect. The report never
+calls model endpoints, writes caches, or prints prompt text.
+
+Run it from the checkout root:
+
+```bash
+python tools/skill_router_doctor.py \
+  --home ~/.hermes \
+  --cache ~/.cache/hermes-skill-router
+```
+
+Use `--format json` for automation. The command exits with status 2 only when a structural error
+is found; warnings (for example, an unavailable reranker or skills excluded by platform/tool
+requirements) still produce a usable report and exit successfully.
+
 ## Documentation
 
 - [technical-documentation.md](technical-documentation.md) covers routing end to end, the request

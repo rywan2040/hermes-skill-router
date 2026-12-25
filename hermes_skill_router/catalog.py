@@ -116,24 +116,75 @@ def strip_catalog(
     return payload, None
 
 
+def _newline_len(content: str, pos: int) -> int:
+    """Return the length of the line break starting at *pos* (``\\n`` or ``\\r\\n``), else 0."""
+    if content.startswith("\r\n", pos):
+        return 2
+    if content.startswith("\n", pos):
+        return 1
+    return 0
+
+
+def _blank_line_len(content: str, pos: int) -> int:
+    """Return the length of a blank-line separator starting at *pos*, else 0."""
+    first = _newline_len(content, pos)
+    if not first:
+        return 0
+    second = _newline_len(content, pos + first)
+    if not second:
+        return 0
+    return first + second
+
+
+def _newline_len_before(content: str, pos: int) -> int:
+    """Return the length of the line break ending at *pos*, else 0."""
+    if pos >= 2 and content[pos - 2 : pos] == "\r\n":
+        return 2
+    if pos >= 1 and content[pos - 1] == "\n":
+        return 1
+    return 0
+
+
+def _blank_line_len_before(content: str, pos: int) -> int:
+    """Return the length of a blank-line separator ending at *pos*, else 0."""
+    first = _newline_len_before(content, pos)
+    if not first:
+        return 0
+    second = _newline_len_before(content, pos - first)
+    if not second:
+        return 0
+    return first + second
+
+
 def _find_section(content: str) -> Tuple[int, int, int, int, bool] | None:
     """Return ``(start, end, block_open_end, block_close_at, one_shot)`` of the section, or ``None``."""
     open_at = content.find(BLOCK_OPEN)
     if open_at == -1:
         return None
-    close_at = content.find(BLOCK_CLOSE, open_at + len(BLOCK_OPEN))
-    if close_at == -1:
+    # Only a closing tag on a line of its own ends the block: a description may quote the
+    # tag literally. Indentation, trailing blanks and CRLF line endings are tolerated so a
+    # catalog formatted with either newline style still parses.
+    section = content[open_at + len(BLOCK_OPEN) :]
+    close_match = re.search(r"(?m)^[ \t]*</available_skills>[ \t]*\r?$", section)
+    if close_match is None:
         return None
+    close_at = (
+        open_at
+        + len(BLOCK_OPEN)
+        + close_match.start()
+        + close_match.group(0).index(BLOCK_CLOSE)
+    )
     heading_at = content.rfind(SKILLS_HEADING, 0, open_at)
     if heading_at == -1:
         return None
     if heading_at > 0 and content[heading_at - 1] != "\n":
         return None
-    one_shot = content[heading_at:open_at].startswith(ONESHOT_LEAD)
-    end = close_at + len(BLOCK_CLOSE)
-    if content.startswith("\n\n" + TRAILING_GUIDANCE, end):
-        end += len(TRAILING_GUIDANCE) + 2
-    elif not one_shot and content.startswith("\n\n", end):
+    one_shot = content[heading_at:open_at].replace("\r\n", "\n").startswith(ONESHOT_LEAD)
+    end = open_at + len(BLOCK_OPEN) + close_match.end()
+    blank = _blank_line_len(content, end)
+    if blank and content.startswith(TRAILING_GUIDANCE, end + blank):
+        end += blank + len(TRAILING_GUIDANCE)
+    elif not one_shot and blank:
         # An unknown paragraph follows the block: the section end is ambiguous, change nothing.
         return None
     end = _consume_notes(content, end)
@@ -149,10 +200,17 @@ def _consume_notes(content: str, end: int) -> int:
     never listed; their note leaves with the section. A following prompt part is joined with a
     blank line, so only a single newline before ``(`` starts a note.
     """
-    while content.startswith("\n(", end):
-        next_newline = content.find("\n", end + 1)
+    while True:
+        newline = _newline_len(content, end)
+        if not newline or not content.startswith("(", end + newline):
+            break
+        next_newline = content.find("\n", end + newline)
         line_end = len(content) if next_newline == -1 else next_newline
-        if not content[end + 1 : line_end].rstrip().endswith(")"):
+        note = content[end + newline : line_end].rstrip()
+        if not note.endswith(")") or not (
+            note.startswith("(Categories marked [names only]")
+            or note.startswith("(A copy of ")
+        ):
             break
         end = line_end
     return end
@@ -261,10 +319,13 @@ def _configured(names: Sequence[str]) -> Tuple[str, ...]:
 
 def _cut(content: str, start: int, end: int) -> str:
     """Remove ``content[start:end]`` plus one paragraph separator so the join survives."""
-    if content.startswith("\n\n", end):
-        return content[:start] + content[end + 2 :]
-    if start >= 2 and content[start - 2 : start] == "\n\n":
-        return content[: start - 2] + content[end:]
-    if start >= 1 and content[start - 1] == "\n":
-        return content[: start - 1] + content[end:]
+    after = _blank_line_len(content, end)
+    if after:
+        return content[:start] + content[end + after :]
+    before = _blank_line_len_before(content, start)
+    if before:
+        return content[: start - before] + content[end:]
+    before = _newline_len_before(content, start)
+    if before:
+        return content[: start - before] + content[end:]
     return content[:start] + content[end:]

@@ -222,6 +222,25 @@ def test_a_healthy_search_returns_the_rows_and_writes_the_search_record(
     assert stored["turn_id"] == ""
 
 
+def test_a_successful_search_broadcasts_the_desktop_suggestions_event(
+    tmp_path, fake_clients, session, monkeypatch
+):
+    module = ModuleType("hermes_cli.plugin_events")
+    events = []
+    module.broadcast_plugin_event = lambda *args: events.append(args)
+    package = ModuleType("hermes_cli")
+    package.plugin_events = module
+    monkeypatch.setitem(sys.modules, "hermes_cli", package)
+    monkeypatch.setitem(sys.modules, "hermes_cli.plugin_events", module)
+
+    answer = json.loads(
+        handle({"query": QUERY}, settings=settings(tmp_path), session_id=session)
+    )
+
+    assert [row["name"] for row in answer["skills"]] == ["beta", "alpha", "gamma"]
+    assert events == [("hermes-skill-router", "suggestions.updated", {"turn_id": ""})]
+
+
 def test_the_search_tool_still_answers_after_a_dump_record(tmp_path, fake_clients, session):
     """The dump record governs the turn's rewrite, not the search tool.
 
@@ -433,6 +452,7 @@ def test_a_search_leaves_the_next_turn_unchanged(tmp_path, fake_clients, session
     assert sorted(path.name for path in tmp_path.iterdir()) == [
         "suggestions.json",
         "writeback-store.json",
+        "writeback-store.json.lock",
     ]
 
 

@@ -122,11 +122,13 @@ from .search import (
     EMBED_FAILED,
     RERANK_FAILED,
     Ranked,
+    SearchRow,
     dumped,
     forget_session,
     rank,
-    remember_dump,
+    claim_dump,
     remember_partition,
+    restrict_index,
 )
 from .select import Suggestion, select
 from .setup_check import BUNDLED_BASES, check_setup_state, setup_note
@@ -369,8 +371,10 @@ def _compose(
         if dumped_before:
             return {"request": dict(payload)}
         if not previous and not stripped_already:
-            remember_dump(session_id, task_id=task_id)
-            return None
+            if claim_dump(session_id, task_id=task_id):
+                return None
+            # A concurrent failure already claimed the one full-catalog dump. This loser must
+            # establish stripped state and avoid sending the catalog a second time.
         mark_stripped(store_key, cfg.cache_path)
         return {"request": {**dict(payload), "messages": stripped_messages}}
 
@@ -414,7 +418,18 @@ def _compose(
                     uses_live=embed is default_embed and rerank is default_rerank,
                 )
             return _fail("index build failed", note)
-    if not index.names:
+    # A truncated prompt can reuse unseen saved rows, but never an explicitly
+    # excluded, pinned or names-only skill. Filter before cutting the shortlist.
+    if partition.kept.names or cfg.eager_skills or cfg.deferred_skills:
+        excluded = set(partition.kept.names).union(cfg.eager_skills)
+        deferred = set(cfg.deferred_skills)
+        allowed = [
+            SearchRow(name, description)
+            for name, description in zip(index.names, index.descriptions)
+            if name not in excluded and (not deferred or name in deferred)
+        ]
+        index = restrict_index(cfg, index, allowed)
+    if index is None or not index.names:
         return _fail("the skill index carries no row")
     if dumped_before:
         # A dump earlier in this window already showed every skill, so nothing is suggestible
@@ -546,14 +561,16 @@ def _compose(
     }
     _recorder(
         cfg,
-        ROUTED,
-        [name for name, _score in selected],
+        ROUTED if admitted else INERT,
+        [name for name, _score in selected] if admitted else (),
         session_id,
         turn_id,
         notify,
         note=note,
     )()
     return {"request": rewritten}
+
+
 
 
 def _query_text(messages: Any) -> str:
@@ -610,12 +627,13 @@ def _content_text(content: Any) -> str:
 
 
 def _already_injected(messages: Any) -> bool:
-    """Return whether the last message already starts with the injected block header."""
+    """Only a trailing system message can be a previously injected block."""
     if not isinstance(messages, list) or not messages:
         return False
     last = messages[-1]
-    content = last.get("content") if isinstance(last, Mapping) else None
-    return isinstance(content, str) and content.startswith(INJECTED_HEADER)
+    if not isinstance(last, Mapping) or last.get("role") != "system":
+        return False
+    return _message_text(last).startswith(INJECTED_HEADER)
 
 
 def _prior_blocks(messages: Any) -> List[str]:
@@ -774,7 +792,7 @@ def _degraded_note(
     if _store_in_play(cfg):
         path = _configured_store_path(cfg)
         if path is not None:
-            skip = _store_skip_state(path)
+            skip = _store_skip_state(path, cfg.state_db_path.strip() or None)
             if skip != "complete":
                 state = associations.heal_state(path)
                 if state == "finished":
@@ -921,7 +939,7 @@ def _failure_note(
     return ENDPOINT_NOTE
 
 
-def _store_skip_state(path: str) -> str:
+def _store_skip_state(path: str, state_db_path: Optional[str] = None) -> str:
     """Return ``complete|missing|unreadable|empty|stale`` for *path*. Never raises.
 
     The associations module owns the completeness rule; this helper only names
@@ -929,7 +947,7 @@ def _store_skip_state(path: str) -> str:
     failure here is swallowed: no evidence of coverage is not coverage.
     """
     try:
-        return associations.store_skip_state(path)
+        return associations.store_skip_state(path, state_db_path)
     except Exception:  # the note must never cost the turn
         logger.debug("skill router: the store skip state raised", exc_info=True)
         return "unreadable"

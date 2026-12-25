@@ -282,10 +282,46 @@ def test_the_route_never_writes_the_record(tmp_path, plugin_api):
     assert path.read_text(encoding="utf-8") == json.dumps(RECORD)
 
 
+def test_dashboard_reads_never_create_or_clear_switch_warnings(tmp_path, plugin_api, monkeypatch):
+    cache = tmp_path / "cache"
+    switches = cache / "config-switches.json"
+    monkeypatch.delenv("HERMES_SKILL_ROUTER_SWITCHES_PATH", raising=False)
+    path = write_record(tmp_path / "suggestions.json")
+    settings = {
+        "cachePath": str(cache / "index.json"),
+        "suggestionsPath": str(path),
+        "showSuggestions": "off",
+    }
+    monkeypatch.setattr(plugin_api, "settings", lambda: settings)
+    assert plugin_api.suggestions() == plugin_api.IDLE
+    assert not cache.exists()
+
+    # A normal load owns warning delivery. Polling after a settings change must
+    # leave the previous state intact until the next normal load.
+    _, package = plugin_api._display_module()
+    package.load(settings)
+    before = switches.read_bytes()
+    settings["showSuggestions"] = True
+    assert plugin_api.suggestions() == read(path)
+    assert switches.read_bytes() == before
+
+
 def test_settings_from_reads_the_documented_entry(plugin_api):
     config = {"plugins": {"entries": {"hermes-skill-router": {"settings": {"suggestionsPath": "/tmp/x.json"}}}}}
 
     assert plugin_api.settings_from(config) == {"suggestionsPath": "/tmp/x.json"}
+
+
+def test_settings_from_merges_missing_keys_from_legacy_subtree(plugin_api):
+    config = {"plugins": {"entries": {"hermes-skill-router": {
+        "settings": {"suggestionsPath": "/tmp/current.json"},
+        "config": {"showSuggestions": False, "suggestionsPath": "/tmp/legacy.json"},
+    }}}}
+
+    assert plugin_api.settings_from(config) == {
+        "suggestionsPath": "/tmp/current.json",
+        "showSuggestions": False,
+    }
 
 
 def test_settings_from_falls_back_to_the_legacy_subtree_and_tolerates_junk(plugin_api):
@@ -303,6 +339,25 @@ def test_the_route_reads_the_path_the_profile_configures(tmp_path, plugin_api, m
 
     assert plugin_api.answer() == read(path)
     assert plugin_api.answer()["names"] == ["delta"]
+
+
+@pytest.mark.parametrize("failure", ["unreadable", "invalid"])
+def test_profile_failure_does_not_show_the_default_record(tmp_path, plugin_api, monkeypatch, failure):
+    from types import ModuleType
+
+    monkeypatch.setenv("USERPROFILE" if os.name == "nt" else "HOME", str(tmp_path))
+    path = write_record(Path(DEFAULTS["suggestionsPath"]).expanduser())
+    assert plugin_api.answer(path)["status"] == "routed"
+
+    def load_profile():
+        if failure == "unreadable":
+            raise OSError("profile unavailable")
+        return []
+
+    module = ModuleType("hermes_cli.config")
+    module.load_config_readonly = load_profile
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", module)
+    assert plugin_api.suggestions() == plugin_api.IDLE
 
 
 def test_an_empty_config_targets_the_documented_default_path(plugin_api, monkeypatch):

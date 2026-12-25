@@ -228,6 +228,9 @@ def test_the_client_reuses_the_embeddings_opener():
         {"results": [{"index": True, "relevance_score": 0.5}, {"index": 1, "relevance_score": 0.4}]},
         {"results": [{"index": 0, "relevance_score": "0.5"}, {"index": 1, "relevance_score": 0.4}]},
         {"results": [{"index": 0, "relevance_score": None}, {"index": 1, "relevance_score": 0.4}]},
+        {"results": [{"index": 0, "relevance_score": 1.01}, {"index": 1, "relevance_score": 0.4}]},
+        {"results": [{"index": 0, "relevance_score": -0.01}, {"index": 1, "relevance_score": 0.4}]},
+        {"results": [{"index": 0, "relevance_score": 10**1000}, {"index": 1, "relevance_score": 0.4}]},
         {"results": [{"index": 0}, {"index": 1, "relevance_score": 0.4}]},
         {
             "results": [

@@ -209,7 +209,8 @@ def build_term_index(
 
 def write_term_index(path: str, index: TermIndex) -> None:
     """Write *index* to *path* atomically, so a reader sees the old file or the new one."""
-    directory = os.path.dirname(os.path.expanduser(path)) or "."
+    path = os.path.expanduser(path)
+    directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
     temporary: Optional[str] = None
     handle = tempfile.NamedTemporaryFile(
@@ -244,11 +245,15 @@ def load_term_index(path: str, rows: Sequence[Document]) -> Optional[TermIndex]:
     the same thing: there is no term index for this catalog.
     """
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(os.path.expanduser(path), "r", encoding="utf-8") as handle:
             data = json.load(handle)
     except (OSError, ValueError):
         return None
-    index = _parse(data)
+    try:
+        index = _parse(data)
+    except OverflowError:
+        # JSON integers can exceed the range of a floating-point scoring constant.
+        return None
     if index is None:
         return None
     if index.k1 != BM25_K1 or index.b != BM25_B:

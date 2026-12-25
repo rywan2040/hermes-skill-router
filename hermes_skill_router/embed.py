@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import urllib.error
@@ -184,7 +185,7 @@ def embed_texts(cfg: Config, texts: Sequence[str]) -> Optional[List[List[float]]
         HEALTH.failure(endpoint)
         logger.debug("embeddings endpoint %s failed: %r", endpoint, exc)
         return None
-    vectors = _vectors(raw, len(texts))
+    vectors = parse_embeddings(raw, len(texts))
     if vectors is None:
         HEALTH.failure(endpoint)
         logger.debug("embeddings endpoint %s returned an unusable body", endpoint)
@@ -193,7 +194,20 @@ def embed_texts(cfg: Config, texts: Sequence[str]) -> Optional[List[List[float]]
     return vectors
 
 
-def _vectors(raw: bytes, expected: int) -> Optional[List[List[float]]]:
+def parse_vector(vector: Sequence[float]) -> Optional[List[float]]:
+    """Validate numeric components before using a response or a saved vector."""
+    if not vector or not all(
+        isinstance(value, (int, float)) and not isinstance(value, bool) for value in vector
+    ):
+        return None
+    try:
+        converted = [float(value) for value in vector]
+    except OverflowError:
+        return None
+    return converted if all(math.isfinite(value) for value in converted) else None
+
+
+def parse_embeddings(raw: bytes, expected: int) -> Optional[List[List[float]]]:
     """Parse a response body into one vector per input, or ``None`` when it is unusable."""
     try:
         body = json.loads(raw.decode("utf-8"))
@@ -205,17 +219,20 @@ def _vectors(raw: bytes, expected: int) -> Optional[List[List[float]]]:
     if not isinstance(data, list) or len(data) != expected:
         return None
     vectors: List[List[float]] = []
-    for entry in data:
+    indexed = any(isinstance(entry, dict) and "index" in entry for entry in data)
+    for position, entry in enumerate(data):
         if not isinstance(entry, dict):
             return None
+        # The protocol requires input order. Never cache a vector against another row.
+        if indexed:
+            index = entry.get("index")
+            if type(index) is not int or index != position:
+                return None
         vector = entry.get("embedding")
-        if not isinstance(vector, list) or not vector:
+        converted = parse_vector(vector) if isinstance(vector, list) else None
+        if converted is None:
             return None
-        if not all(
-            isinstance(value, (int, float)) and not isinstance(value, bool) for value in vector
-        ):
-            return None
-        vectors.append([float(value) for value in vector])
+        vectors.append(converted)
     if len({len(vector) for vector in vectors}) != 1:
         # Mixed widths cannot be scored against one index; refuse rather than rank with them.
         return None

@@ -106,6 +106,7 @@ def path_candidates(records: Sequence[Any], known: Mapping[str, Any]) -> List[st
     """
     candidates: List[str] = []
     seen: set = set()
+    windows_names: Optional[Dict[str, str]] = None
     for record in records:
         batch = record.get("tool_calls") if isinstance(record, Mapping) else None
         calls = batch if isinstance(batch, (list, tuple)) else (record,)
@@ -125,10 +126,15 @@ def path_candidates(records: Sequence[Any], known: Mapping[str, Any]) -> List[st
             path = raw.get("path") or raw.get("file_path")
             if not isinstance(path, str):
                 continue
+            if os.name == "nt" and windows_names is None:
+                windows_names = {os.path.normcase(name): name for name in known}
             for part in path.replace("\\", "/").split("/"):
-                if part in known and part not in seen:
-                    seen.add(part)
-                    candidates.append(part)
+                name = part
+                if windows_names is not None and part not in known:
+                    name = windows_names.get(os.path.normcase(part), part)
+                if name in known and name not in seen:
+                    seen.add(name)
+                    candidates.append(name)
     return candidates
 
 
@@ -187,7 +193,7 @@ def _path_index(path_map: Mapping[str, str]) -> Tuple[Dict[str, str], Dict[str, 
     for name, path in path_map.items():
         if not isinstance(name, str) or not isinstance(path, str) or not path:
             continue
-        normalised = os.path.normpath(path)
+        normalised = os.path.normcase(os.path.normpath(path))
         exact[normalised] = name
         roots[os.path.dirname(normalised)] = name
     return exact, roots
@@ -197,7 +203,7 @@ def _resolve_path(path: str, exact: Mapping[str, str], roots: Mapping[str, str])
     """Return the known skill a resolvable path belongs to, or ``None``."""
     if not isinstance(path, str) or not path:
         return None
-    normalised = os.path.normpath(path)
+    normalised = os.path.normcase(os.path.normpath(path))
     name = exact.get(normalised)
     if name is not None:
         return name
@@ -206,7 +212,7 @@ def _resolve_path(path: str, exact: Mapping[str, str], roots: Mapping[str, str])
         name = roots.get(parent)
         if name is not None:
             relative = os.path.relpath(normalised, parent)
-            if relative == "SKILL.md" or relative.split(os.sep)[0] == "references":
+            if relative == os.path.normcase("SKILL.md") or relative.split(os.sep)[0] == "references":
                 return name
             return None
         parent = os.path.dirname(parent)

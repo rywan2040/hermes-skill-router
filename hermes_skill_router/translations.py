@@ -17,6 +17,8 @@ import tempfile
 import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from .config import _state_lock
+
 logger = logging.getLogger("hermes_skill_router.translations")
 
 CACHE_FILENAME = "translations.json"
@@ -29,8 +31,13 @@ PROMPT = (
 
 Translator = Callable[[Any, str, str], str]
 
-_MEMO: Dict[Tuple[str, str], Dict[str, str]] = {}
+# All models share one file. Each entry key already includes its model.
+_MEMO: Dict[str, Dict[str, str]] = {}
 _MEMO_LOCK = threading.Lock()
+#: Serializes the disk writes of :func:`remember` without holding ``_MEMO_LOCK`` across the
+#: fsync: readers keep answering from the memo while a save is in flight, and each saver
+#: writes the latest memo snapshot so an older one can never overwrite a newer entry.
+_SAVE_LOCK = threading.Lock()
 _WARM_LOCK = threading.Lock()
 _WARMING: set[str] = set()
 
@@ -91,15 +98,11 @@ def _read_entries(path: str) -> Dict[str, str]:
     return result
 
 
-def _entries(path: str, model: str) -> Dict[str, str]:
-    memo_key = (path, model)
-    with _MEMO_LOCK:
-        cached = _MEMO.get(memo_key)
-        if cached is not None:
-            return cached
-        loaded = _read_entries(path)
-        _MEMO[memo_key] = loaded
-        return loaded
+def _entries_locked(path: str) -> Dict[str, str]:
+    """Load the shared snapshot on first use while the caller holds _MEMO_LOCK."""
+    if path not in _MEMO:
+        _MEMO[path] = _read_entries(path)
+    return _MEMO[path]
 
 
 def lookup(cfg: Any, name: str, description: str) -> str:
@@ -109,7 +112,9 @@ def lookup(cfg: Any, name: str, description: str) -> str:
     if not path or not model or not description:
         return ""
     try:
-        return _entries(path, model).get(key_for(model, name, description), "")
+        key = key_for(model, name, description)
+        with _MEMO_LOCK:
+            return _entries_locked(path).get(key, "")
     except Exception:
         return ""
 
@@ -149,16 +154,29 @@ def _save(path: str, entries: Dict[str, str]) -> None:
 
 
 def remember(path: str, model: str, name: str, description: str, zh: str) -> None:
-    """Store one translation in memory and persist the cache atomically."""
+    """Store one translation in memory and persist the cache atomically.
+
+    The memo is updated under ``_MEMO_LOCK`` and the disk write runs under ``_SAVE_LOCK`` alone,
+    from the latest memo snapshot, so a reader never waits on the fsync and a slow saver can
+    never replace the file with an older snapshot.
+    """
     key = key_for(model, name, description)
     with _MEMO_LOCK:
-        snapshot = dict(_MEMO.get((path, model), {}))
-        snapshot[key] = zh
-        _MEMO[(path, model)] = snapshot
-    try:
-        _save(path, snapshot)
-    except OSError as exc:
-        logger.debug("translations: cache write failed: %s", exc)
+        _entries_locked(path)[key] = zh
+    with _SAVE_LOCK:
+        # The memo is process-local, so a second process may have written entries
+        # since this process first loaded the file. Serialize the disk read/merge/write
+        # and refresh from disk while holding the existing cross-platform state lock.
+        with _state_lock(path, create_dir=True):
+            with _MEMO_LOCK:
+                latest = _read_entries(path)
+                latest.update(_entries_locked(path))
+                _MEMO[path] = latest
+                snapshot = dict(latest)
+            try:
+                _save(path, snapshot)
+            except OSError as exc:
+                logger.debug("translations: cache write failed: %s", exc)
 
 
 def _default_translate(cfg: Any, name: str, description: str) -> str:
@@ -204,6 +222,7 @@ def warm_once(
 ) -> int:
     """Translate up to ``translationMaxPerTurn`` missing descriptions, synchronously.
 
+    Each attempted translation counts toward the limit, including failures.
     Returns the number of entries added. *translator* replaces the HTTP call in tests.
     """
     path = cache_path(cfg)
@@ -217,7 +236,7 @@ def warm_once(
     added = 0
     seen: set[str] = set()
     for name, description in rows:
-        if added >= limit:
+        if len(seen) >= limit:
             break
         clipped = description[: cfg.max_description_chars]
         if not clipped.strip() or _has_cjk(clipped):
@@ -248,7 +267,7 @@ def trigger_warmup(
 
     At most one pass runs per process. Nothing here raises into the routing path.
     """
-    if not enabled(cfg):
+    if not enabled(cfg) or cfg.translation_max_per_turn <= 0:
         return False
     max_chars = cfg.max_description_chars
     missing = False

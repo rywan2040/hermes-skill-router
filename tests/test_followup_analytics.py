@@ -1544,6 +1544,36 @@ def test_pre_v2_backup_copy_is_rejected(endpoint, tmp_path):
     assert "pre-v2" in result.stderr
 
 
+def test_replay_rejects_misordered_or_nonfinite_embeddings():
+    script = _script_module()
+    for data in (
+        [{"index": 1, "embedding": [2]}, {"index": 0, "embedding": [1]}],
+        [{"embedding": [float("nan")]}],
+    ):
+        raw = json.dumps({"data": data}).encode()
+        with pytest.raises(script.EmbedError, match="analytics embed error"):
+            script._parse_embeddings(raw, len(data), "fixture")
+
+
+@pytest.mark.parametrize("catalog_size", [1, 17])
+def test_replay_rejects_width_changes_across_requests(catalog_size):
+    script = _script_module()
+    dimensions = iter([2, 3])
+
+    def changing_width(request):
+        vector = [1.0] * next(dimensions)
+        data = [{"embedding": vector} for _ in request.json()["input"]]
+        return Response(body={"data": data})
+
+    server = FakeEndpoint(responder=changing_width)
+    try:
+        names = [f"skill-{i}" for i in range(catalog_size)]
+        with pytest.raises(script.EmbedError, match="dimension"):
+            script.search_scores(names, names, ["query"], 400, server.base_url, "model", 2)
+    finally:
+        server.close()
+
+
 def test_unreachable_embed_endpoint_is_a_named_error(endpoint, tmp_path):
     paths = make_case(tmp_path)
     result = run_script(endpoint, paths, embed_url="http://127.0.0.1:1/v1/embeddings")

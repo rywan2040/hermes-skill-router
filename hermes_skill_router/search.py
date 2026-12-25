@@ -43,7 +43,8 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from .catalog import CatalogRows, Partition
 from .config import Config
 from .embed import embed_texts as default_embed
-from .library import Index, load_or_build, path_resolver, shortlist
+from .library import Index, _bm25_text, document_text, load_or_build, path_resolver, shortlist
+from . import bm25
 from .rerank import rerank as default_rerank
 from .select import select
 
@@ -142,6 +143,16 @@ def remember_dump(session_id: str, *, task_id: str = "") -> None:
         _DUMPED.add(_key(session_id, task_id))
 
 
+def claim_dump(session_id: str, *, task_id: str = "") -> bool:
+    """Atomically claim the one full-catalog fallback for this caller's current window."""
+    key = _key(session_id, task_id)
+    with _PARTITIONS_LOCK:
+        if key in _DUMPED:
+            return False
+        _DUMPED.add(key)
+        return True
+
+
 def dumped(session_id: str, *, task_id: str = "") -> bool:
     """Return whether the whole catalog already went out in this caller's current window.
 
@@ -210,6 +221,38 @@ def catalog_rows(cfg: Config, session_id: str, *, task_id: str = "") -> Optional
     )
 
 
+def restrict_index(cfg: Config, index: Index, rows: Sequence[SearchRow]) -> Optional[Index]:
+    """Return *index* narrowed to the names *rows* carry, or ``None`` when none of them is indexed.
+
+    A saved index can be broader than this prompt's current routed partition. Restricting every
+    ranking channel to the names the prompt actually showed keeps vectors and the BM25 term
+    index aligned with the descriptions the prompt carried.
+    """
+    current = {row.name: row.description for row in rows}
+    positions = [position for position, name in enumerate(index.names) if name in current]
+    if not positions:
+        return None
+    if len(positions) == len(index.names):
+        return index
+    names = [index.names[position] for position in positions]
+    descriptions = [current[name] for name in names]
+    term_index = (
+        bm25.build_term_index(
+            [(name, _bm25_text(cfg, name, description)) for name, description in zip(names, descriptions)]
+        )
+        if index.term_index is not None
+        else None
+    )
+    return Index(
+        names=names,
+        descriptions=descriptions,
+        vectors=[index.vectors[position] for position in positions],
+        dim=index.dim,
+        fingerprint=index.fingerprint,
+        term_index=term_index,
+    )
+
+
 def select_rows(
     cfg: Config,
     rows: Sequence[SearchRow],
@@ -259,6 +302,13 @@ def select_rows(
             return SearchOutcome(reason=NO_INDEX, detail="the skill index could not be built")
     if not index.names:
         return SearchOutcome(reason=NO_INDEX, detail="the skill index carries no row")
+    try:
+        index = restrict_index(cfg, index, rows)
+    except Exception:  # a plugin bug must never abort a search
+        logger.debug("skill search: the index restriction raised", exc_info=True)
+        return SearchOutcome(reason=NO_INDEX, detail="the skill index could not be built")
+    if index is None:
+        return SearchOutcome()
     # The gate and the selection share one resolver, and every path it answers is saved beside the
     # index cache, so a name is looked up at most once a pass and never again once known.
     resolve = path_resolver(cfg, index, resolve)
@@ -329,6 +379,12 @@ def rank(
     started = monotonic()
     deadline = _deadline(cfg, deadline)
     query_vector, failure = _query_vector(cfg, query, embed or default_embed, deadline)
+    if failure is None and (query_vector is None or len(query_vector) != index.dim):
+        return _failed(
+            EMBED_FAILED,
+            f"query embedding dimension does not match index dimension {index.dim}",
+        )
+
     embed_ms = _elapsed_ms(started)
     if failure is not None:
         return failure
@@ -354,6 +410,12 @@ def rank(
         return failure
     if _budget_left(deadline) is None:
         return _failed(BUDGET_EXPIRED, _budget_message(cfg))
+    if scores is None or len(scores) != len(shortlisted):
+        score_count = len(scores) if scores is not None else 0
+        return _failed(
+            RERANK_FAILED,
+            f"rerank returned {score_count} scores for {len(shortlisted)} candidates",
+        )
     names = [name for name, _description in shortlisted]
     return Ranked(
         candidates=tuple((name, float(score)) for score, name in zip(scores, names)),
@@ -396,9 +458,12 @@ def _query_vector(
             return None, _failed(EMBED_FAILED, "embed timeout")
         return None, _failed(EMBED_FAILED, "embed unreachable")
     try:
-        return [float(value) for value in vectors[0]], None
-    except (TypeError, ValueError):
-        return None, _failed(EMBED_FAILED, "embed unreachable")
+        vector = [float(value) for value in vectors[0]]
+    except (TypeError, ValueError, OverflowError):
+        return None, _failed(EMBED_FAILED, "embed returned unusable values")
+    if not all(math.isfinite(value) for value in vector):
+        return None, _failed(EMBED_FAILED, "embed returned non-finite values")
+    return vector, None
 
 
 def _rerank_scores(
@@ -423,7 +488,13 @@ def _rerank_scores(
         if _budget_left(deadline) is None:
             return None, _failed(BUDGET_EXPIRED, budget)
         return None, _failed(RERANK_FAILED, "rerank unreachable")
-    return scores, None
+    try:
+        converted = [float(score) for score in scores]
+    except (TypeError, ValueError, OverflowError):
+        return None, _failed(RERANK_FAILED, "rerank returned unusable scores")
+    if not all(math.isfinite(score) and 0.0 <= score <= 1.0 for score in converted):
+        return None, _failed(RERANK_FAILED, "rerank returned unusable scores")
+    return converted, None
 
 
 def _failed(reason: str, detail: str) -> Ranked:
