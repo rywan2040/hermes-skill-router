@@ -222,6 +222,67 @@ def test_lookup_answers_while_a_translation_save_is_in_flight(tmp_path, monkeypa
         writer.join(timeout=5)
 
 
+@pytest.mark.parametrize("failure", ["lock", "read", "future-version", "corrupt"])
+def test_cache_update_preserves_unavailable_snapshot(tmp_path, monkeypatch, failure):
+    from contextlib import nullcontext
+
+    cfg = make_cfg(tmp_path)
+    path = tmp_path / "translations.json"
+    translations.remember(str(path), cfg.translation_model, "alpha", "desc", "first")
+    translations.reset_cache()
+    if failure == "future-version":
+        path.write_text('{"version":2,"entries":{}}', encoding="utf-8")
+    elif failure == "corrupt":
+        path.write_text("{broken", encoding="utf-8")
+    elif failure == "lock":
+        monkeypatch.setattr(translations, "_state_lock", lambda *a, **kw: nullcontext(False))
+    else:
+        def denied(*args, **kwargs):
+            raise PermissionError("sharing violation")
+
+        monkeypatch.setattr(translations, "open", denied, raising=False)
+    before = path.read_bytes()
+    translations.remember(str(path), cfg.translation_model, "beta", "desc", "second")
+    assert translations.lookup(cfg, "beta", "desc") == "second"
+    assert path.read_bytes() == before
+
+
+def test_merge_preserves_external_changes_and_retries_pending_writes(tmp_path, monkeypatch):
+    cfg = make_cfg(tmp_path)
+    model = cfg.translation_model
+    path = translations.cache_path(cfg)
+    translations.remember(path, model, "alpha", "desc", "old")
+    translations._save(path, {translations.key_for(model, "alpha", "desc"): "external"})
+
+    def failed_save(*args):
+        raise PermissionError("sharing violation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(translations, "_save", failed_save)
+        translations.remember(path, model, "beta", "desc", "pending")
+    translations.remember(path, model, "gamma", "desc", "third")
+    translations.reset_cache()
+    assert translations.lookup(cfg, "alpha", "desc") == "external"
+    assert translations.lookup(cfg, "beta", "desc") == "pending"
+    assert translations.lookup(cfg, "gamma", "desc") == "third"
+
+
+def test_truncated_translation_is_retried_using_cache_model(tmp_path):
+    fake = FakeEndpoint()
+    try:
+        cfg = make_cfg(tmp_path, translationBaseUrl=fake.base_url, translationModel="  mt  ",
+                       maxDescriptionChars=4)
+        for reason, content in [("length", "partial"), ("stop", "complete")]:
+            fake.answer(body={"choices": [{"finish_reason": reason, "message": {"content": content}}]})
+            assert translations.warm_once(cfg, [("alpha", "Reviews code")]) == int(reason == "stop")
+        assert translations.lookup(cfg, "alpha", "Revi") == "complete"
+        for request in fake.requests:
+            assert request.json()["model"] == "mt"
+            assert request.json()["messages"][0]["content"] == translations.PROMPT + "Revi"
+    finally:
+        fake.close()
+
+
 def test_corrupt_translation_cache_reads_as_no_translation(tmp_path):
     cfg = make_cfg(tmp_path)
     (tmp_path / "translations.json").write_text("{not json", encoding="utf-8")

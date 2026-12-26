@@ -189,7 +189,12 @@ def load_usage(skills_dir_path: str) -> Optional[Dict[str, Dict[str, Any]]]:
         return None
     if not isinstance(data, dict):
         return None
-    return {str(key): value for key, value in data.items() if isinstance(value, dict)}
+    # A partially written map must fail open. Silently dropping malformed rows
+    # can produce a seemingly complete delta and advance the watermark past
+    # skills whose usage was unreadable.
+    if not all(isinstance(value, dict) for value in data.values()):
+        return None
+    return {str(key): value for key, value in data.items()}
 
 
 def _latest_activity(record: Mapping[str, Any]) -> Optional[datetime]:
@@ -312,7 +317,9 @@ def _curator_answer(
     path = watermark_path(cache_path)
     if path is None:
         return None
-    with _state_lock(path, create_dir=True):
+    with _state_lock(path, create_dir=True) as locked:
+        if not locked:
+            return None
         current = last_run_at(directory)
         if current is None:
             return None
@@ -335,6 +342,10 @@ def _curator_answer(
             if not all(isinstance(name, str) for name in cached):
                 return None
             return build(cached)
+        boundary = parse_time(watermark.get("watermark"))
+        run_time = parse_time(current)
+        if boundary is None or run_time is None or run_time <= boundary:
+            return None
         usage = load_usage(directory)
         if usage is None:
             return None
@@ -345,7 +356,9 @@ def _curator_answer(
         if answer is None:
             return None
         record = {"watermark": current, "answered_run": current, "candidates": names}
-        return answer if store_watermark(cache_path, record) else None
+        if not store_watermark(cache_path, record):
+            return None
+        return answer
 
 
 def candidate_names(

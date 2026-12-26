@@ -312,6 +312,26 @@ def test_watermark_write_failure_keeps_full_catalog(home, tmp_path, monkeypatch)
     assert _rewrite_cfg(_delta_cfg(tmp_path)) is None
 
 
+@pytest.mark.parametrize("failure", ["lock", "partial-usage", "older-run", "equivalent-run"])
+def test_uncertain_delta_preserves_watermark(home, tmp_path, monkeypatch, failure):
+    from contextlib import nullcontext
+    from hermes_skill_router import curator
+
+    _, skills, watermark = home
+    _seed_watermark(watermark, T1, T1)
+    before = watermark.read_bytes()
+    current = {"older-run": T0, "equivalent-run": T1.replace("+00:00", "Z")}.get(failure, T2)
+    _set_last_run(skills, current)
+    usage = dict(USAGE)
+    if failure == "partial-usage":
+        usage["agent-changed"] = None
+    if failure == "lock":
+        monkeypatch.setattr(curator, "_state_lock", lambda *args, **kwargs: nullcontext(False))
+    _set_usage(skills, usage)
+    assert _rewrite_cfg(_delta_cfg(tmp_path)) is None
+    assert watermark.read_bytes() == before
+
+
 def test_same_run_repeats_the_answer(home, tmp_path):
     """A later middleware call in the same run repeats the cached answer."""
     _root, skills, watermark = home

@@ -35,6 +35,7 @@ from hermes_skill_router.fusion import (  # noqa: E402
     DEFAULT_FRECENCY_CAP_POSITIONS,
     DEFAULT_FRECENCY_HALF_LIFE_DAYS,
     RRF_CONSTANT,
+    FusionConfig,
     apply_frecency,
     cut_shortlist,
     fuse_rankings,
@@ -214,6 +215,21 @@ def test_resolve_fusion_config_defaults_and_bounds_every_value():
     assert bad.semantic is False
     assert bad.bm25 is True
     assert (bad.half_life_days, bad.cap_positions) == (14, 5)
+
+
+def test_direct_fusion_config_instances_receive_the_same_bounds():
+    direct = resolve_fusion_config(
+        FusionConfig(
+            mode="unexpected",
+            semantic=1,
+            bm25=False,
+            half_life_days=float("nan"),
+            cap_positions=-2,
+        )
+    )
+    assert direct == FusionConfig(
+        mode="live", semantic=True, bm25=False, associations=True, half_life_days=14, cap_positions=5
+    )
 
 
 # ---------------------------------------------------------------------------

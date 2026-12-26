@@ -57,6 +57,7 @@ MODEL_ID = "tasksource-decider-nano"
 DEFAULT_THREADS = 8
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8010
+MAX_REQUEST_BYTES = 1_048_576
 
 #: The cache layout the setup script defaults to; ``DECIDER_DIR`` overrides it with
 #: the directory the user confirmed before the download.
@@ -258,8 +259,24 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in ("/rerank", "/v1/rerank", "/v2/rerank"):
             self._send(404, {"error": "not found"})
             return
+        if not self.state.ready:
+            self._send(503, {"error": "the rerank model is still loading"})
+            return
         try:
             length = int(self.headers.get("content-length", "0"))
+        except ValueError:
+            self.close_connection = True
+            self._send(400, {"error": "body must be a JSON object"})
+            return
+        if length < 0:
+            self.close_connection = True
+            self._send(400, {"error": "content-length must be non-negative"})
+            return
+        if length > MAX_REQUEST_BYTES:
+            self.close_connection = True
+            self._send(413, {"error": "request body is too large"})
+            return
+        try:
             payload = json.loads(self.rfile.read(length) or b"{}")
         except (ValueError, UnicodeDecodeError):
             self._send(400, {"error": "body must be a JSON object"})
@@ -269,15 +286,20 @@ class Handler(BaseHTTPRequestHandler):
             return
         query = payload.get("query", "")
         documents = payload.get("documents", [])
-        if not isinstance(query, str) or not isinstance(documents, list) or not documents:
+        if (
+            not isinstance(query, str)
+            or not isinstance(documents, list)
+            or not documents
+            or any(not isinstance(document, str) for document in documents)
+        ):
             self._send(400, {"error": "query and a non-empty documents array are required"})
             return
         try:
             started = time.time()
-            scores = score_documents(self.state, query, [str(document) for document in documents])
+            scores = score_documents(self.state, query, documents)
             elapsed = time.time() - started
             top = max(scores) if scores else 0.0
-            corpus = "tool" if any(str(d).startswith(TOOL_PREFIX) for d in documents[:1]) else "skill"
+            corpus = "tool" if documents[0].startswith(TOOL_PREFIX) else "skill"
             print(
                 f"rerank docs={len(documents)} corpus={corpus} max={top:.4f} {elapsed:.2f}s",
                 flush=True,

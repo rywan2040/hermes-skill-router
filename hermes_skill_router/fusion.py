@@ -94,7 +94,14 @@ def resolve_fusion_config(raw: Any = None) -> FusionConfig:
     movement.
     """
     if isinstance(raw, FusionConfig):
-        return raw
+        return FusionConfig(
+            mode=raw.mode if raw.mode in FUSION_MODES else "live",
+            semantic=raw.semantic if isinstance(raw.semantic, bool) else True,
+            bm25=raw.bm25 if isinstance(raw.bm25, bool) else True,
+            associations=raw.associations if isinstance(raw.associations, bool) else True,
+            half_life_days=_positive(raw.half_life_days, DEFAULT_FRECENCY_HALF_LIFE_DAYS),
+            cap_positions=_cap(raw.cap_positions),
+        )
     record = raw if isinstance(raw, Mapping) else {}
     mode = record.get("mode")
     channels = record.get("channels")

@@ -40,12 +40,14 @@ _MEMO_LOCK = threading.Lock()
 _SAVE_LOCK = threading.Lock()
 _WARM_LOCK = threading.Lock()
 _WARMING: set[str] = set()
+_PENDING: Dict[str, Dict[str, str]] = {}
 
 
 def reset_cache() -> None:
     """Drop every in-process cache; tests call this between temporary files."""
     with _MEMO_LOCK:
         _MEMO.clear()
+        _PENDING.clear()
     with _WARM_LOCK:
         _WARMING.clear()
 
@@ -103,6 +105,23 @@ def _entries_locked(path: str) -> Dict[str, str]:
     if path not in _MEMO:
         _MEMO[path] = _read_entries(path)
     return _MEMO[path]
+
+
+def _disk_entries(path: str) -> tuple[Dict[str, str], bool]:
+    """Return entries and whether an existing file has the current cache shape."""
+    if not os.path.exists(path):
+        return {}, True
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError, UnicodeError):
+        return {}, False
+    if not isinstance(data, dict) or data.get("version") != CACHE_VERSION:
+        return {}, False
+    entries = data.get("entries")
+    if not isinstance(entries, dict):
+        return {}, False
+    return _read_entries(path), True
 
 
 def lookup(cfg: Any, name: str, description: str) -> str:
@@ -163,18 +182,32 @@ def remember(path: str, model: str, name: str, description: str, zh: str) -> Non
     key = key_for(model, name, description)
     with _MEMO_LOCK:
         _entries_locked(path)[key] = zh
+        _PENDING.setdefault(path, {})[key] = zh
     with _SAVE_LOCK:
         # The memo is process-local, so a second process may have written entries
         # since this process first loaded the file. Serialize the disk read/merge/write
         # and refresh from disk while holding the existing cross-platform state lock.
-        with _state_lock(path, create_dir=True):
+        with _state_lock(path, create_dir=True) as locked:
+            if not locked:
+                return
             with _MEMO_LOCK:
-                latest = _read_entries(path)
-                latest.update(_entries_locked(path))
+                latest, usable = _disk_entries(path)
+                if not usable:
+                    logger.debug("translations: refusing to replace an unreadable cache: %s", path)
+                    return
+                pending = dict(_PENDING.get(path, {}))
+                latest.update(pending)
                 _MEMO[path] = latest
                 snapshot = dict(latest)
             try:
                 _save(path, snapshot)
+                with _MEMO_LOCK:
+                    current = _PENDING.get(path, {})
+                    for key in pending:
+                        if current.get(key) == pending[key]:
+                            current.pop(key, None)
+                    if not current:
+                        _PENDING.pop(path, None)
             except OSError as exc:
                 logger.debug("translations: cache write failed: %s", exc)
 
@@ -184,6 +217,7 @@ def _default_translate(cfg: Any, name: str, description: str) -> str:
     from .embed import opener
 
     endpoint = cfg.translation_base_url.rstrip("/") + cfg.translation_path
+    model = (getattr(cfg, "translation_model", "") or "").strip()
     headers = {"Content-Type": "application/json"}
     env_name = (getattr(cfg, "translation_api_key_env", "") or "").strip()
     key = os.environ.get(env_name, "") if env_name else ""
@@ -191,7 +225,7 @@ def _default_translate(cfg: Any, name: str, description: str) -> str:
         headers["Authorization"] = f"Bearer {key}"
     body = json.dumps(
         {
-            "model": cfg.translation_model,
+            "model": model,
             "messages": [{"role": "user", "content": PROMPT + description}],
             "temperature": 0,
             "max_tokens": 500,
@@ -205,7 +239,10 @@ def _default_translate(cfg: Any, name: str, description: str) -> str:
         with opener().open(request, timeout=cfg.translation_timeout_ms / 1000.0) as response:
             raw = response.read()
         data = json.loads(raw)
-        content = data["choices"][0]["message"]["content"]
+        choice = data["choices"][0]
+        if not isinstance(choice, dict) or choice.get("finish_reason") not in (None, "stop"):
+            return ""
+        content = choice["message"]["content"]
     except Exception as exc:  # endpoint or body failure: keep the English document text
         logger.debug("translations: endpoint failed for %s: %r", name, exc)
         return ""

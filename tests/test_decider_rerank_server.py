@@ -75,6 +75,20 @@ def _request(
         connection.close()
 
 
+def _request_with_content_length(address: Tuple[str, int], length: str) -> Tuple[int, Optional[Any]]:
+    """Send headers without a body to exercise early Content-Length rejection."""
+    connection = http.client.HTTPConnection(address[0], address[1], timeout=2)
+    try:
+        connection.putrequest("POST", "/v1/rerank")
+        connection.putheader("Content-Length", length)
+        connection.endheaders()
+        response = connection.getresponse()
+        data = response.read()
+        return response.status, (json.loads(data) if data else None)
+    finally:
+        connection.close()
+
+
 @contextmanager
 def _serve(state: decider_rerank_server.DeciderState) -> Iterator[Tuple[str, int]]:
     """Run the real server on an ephemeral loopback port for the duration of the block."""
@@ -133,6 +147,31 @@ def test_health_reports_loading_before_the_model_is_installed() -> None:
         status, body = _request(address, "GET", "/health")
     assert status == 200
     assert body == {"status": "loading"}
+
+
+def test_rerank_reports_loading_before_the_model_is_installed() -> None:
+    with _serve(decider_rerank_server.DeciderState(threads=8)) as address:
+        status, body = _request(
+            address, "POST", "/v1/rerank", {"query": "q", "documents": [_skill("a", "d")]}
+        )
+    assert status == 503
+    assert body == {"error": "the rerank model is still loading"}
+
+
+@pytest.mark.parametrize(
+    ("length", "expected_status", "expected_error"),
+    [
+        ("-1", 400, "content-length must be non-negative"),
+        (str(decider_rerank_server.MAX_REQUEST_BYTES + 1), 413, "request body is too large"),
+    ],
+)
+def test_bad_content_length_is_rejected_without_reading_a_body(
+    length: str, expected_status: int, expected_error: str
+) -> None:
+    with _serve(_ready_state()) as address:
+        status, body = _request_with_content_length(address, length)
+    assert status == expected_status
+    assert body == {"error": expected_error}
 
 
 def test_an_unknown_get_path_is_404() -> None:
@@ -294,8 +333,9 @@ def test_an_unrecognised_document_is_scored_as_a_skill_by_position() -> None:
         {"query": 5, "documents": ["doc"]},
         {"query": "q", "documents": "doc"},
         {"query": "q", "documents": {"a": "b"}},
+        {"query": "q", "documents": ["valid", 5]},
     ],
-    ids=["empty", "no-documents", "empty-documents", "query-not-text", "documents-not-list", "documents-object"],
+    ids=["empty", "no-documents", "empty-documents", "query-not-text", "documents-not-list", "documents-object", "documents-non-text"],
 )
 def test_bad_input_is_400_without_calling_the_decider(payload: Dict[str, Any]) -> None:
     state = decider_rerank_server.DeciderState(threads=8)

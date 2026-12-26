@@ -74,9 +74,14 @@ export function isMissingRoute(error) {
     return false
   }
 
-  const status = Number(error.statusCode)
+  const status = [
+    error.statusCode,
+    error.status,
+    error.status_code,
+    error.response && error.response.status
+  ].map(Number).find(value => Number.isInteger(value) && value >= 100 && value <= 599)
 
-  if (Number.isInteger(status) && status >= 100 && status <= 599) {
+  if (status !== undefined) {
     return status === 404
   }
 

@@ -615,7 +615,10 @@ out.failure = {
   missing: isMissingRoute(new Error('404: Not Found')),
   none: isMissingRoute(null),
   server: isMissingRoute(new Error('500: boom')),
-  statusCode: isMissingRoute({ statusCode: 404 })
+  statusCode: isMissingRoute({ statusCode: 404 }),
+  status: isMissingRoute({ status: 404 }),
+  statusCodeSnake: isMissingRoute({ status_code: 404 }),
+  responseStatus: isMissingRoute({ response: { status: 404 } })
 }
 
 // The real render path: run the contribution's component with stubbed hooks.
@@ -1087,7 +1090,8 @@ def test_the_desktop_pane_reads_the_plugin_route(desktop):
 
 def test_the_desktop_pane_reports_a_missing_route_and_a_failed_read(desktop):
     assert desktop["failure"] == {"missing": True, "none": False, "server": False, "statusCode": True,
-                                  "conflicting": False}
+                                  "conflicting": False, "status": True, "statusCodeSnake": True,
+                                  "responseStatus": True}
     assert desktop["lines"]["enable"] in desktop["missingRoute"]["text"]
     assert desktop["missingRoute"]["leaked"] == []
     assert desktop["lines"]["readError"] in desktop["readError"]["text"]
