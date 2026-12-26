@@ -85,11 +85,11 @@ def on_post_compaction(
     directly invoked callback falls back to the default config.
     """
     if cache_path is None:
-        cache_path = load().cache_path
-    for named in (session_id, old_session_id):
-        if isinstance(named, str) and named:
-            expire_dump(named)
-            expire_window(named, cache_path)
+        cache_path = load(read_only=True).cache_path
+    ids = (session_id, old_session_id)
+    for named in dict.fromkeys(value for value in ids if isinstance(value, str) and value):
+        expire_dump(named)
+        expire_window(named, cache_path)
 
 
 def on_session_end(session_id: str = "", task_id: str = "", **kwargs: Any) -> None:
@@ -119,7 +119,7 @@ def on_session_end(session_id: str = "", task_id: str = "", **kwargs: Any) -> No
     if not named and task:
         expire_dump(named, task_id=task)
         try:
-            forget_session_ids(task, load().cache_path)
+            forget_session_ids(task, load(read_only=True).cache_path)
         except Exception:
             logger.debug("hermes-skill-router: anonymous window cleanup failed", exc_info=True)
 

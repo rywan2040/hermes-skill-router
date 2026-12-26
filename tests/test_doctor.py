@@ -132,6 +132,25 @@ def test_doctor_warns_about_platform_eligible_skills_missing_from_index(tmp_path
     assert "active prompt catalog" in check["advice"]
 
 
+def test_doctor_uses_yaml_fields_only_inside_complete_skill_headers(tmp_path):
+    headers = {
+        "plain": 'name: "alpha"\nplatforms: [all] # supported\ndescription: |\n  requires_tools: [example]\n---',
+        "gated": 'name: beta\nmetadata: {hermes: {requires_tools: [git]}}\n---',
+        "renamed": 'name: old\nname: current\n---',
+        "unfinished": 'name: ignored\n---example',
+        "empty": '---\nname: body\n---',
+    }
+    for directory, header in headers.items():
+        path = tmp_path / "skills" / directory / "SKILL.md"
+        path.parent.mkdir(parents=True)
+        text = f"---\n{header}\nbody\n".replace("\n", "\r\n")
+        path.write_bytes(text.encode("utf-8-sig"))
+    report = build_report(tmp_path, tmp_path)
+    coverage = next(c["details"] for c in report["checks"] if c["id"] == "skill_coverage")
+    assert coverage["missing_names"] == ["alpha", "current", "empty", "unfinished"]
+    assert coverage["gated_reasons"] == {"beta": ["requires_tools"]}
+
+
 def test_doctor_separates_gated_skills_from_unexplained_index_gaps(tmp_path):
     home = tmp_path / "profile"
     cache = tmp_path / "cache"

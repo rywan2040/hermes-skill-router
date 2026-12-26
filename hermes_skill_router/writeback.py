@@ -91,6 +91,11 @@ def store_path(cache_path: Any) -> Optional[str]:
     return os.path.join(directory, STORE_FILENAME)
 
 
+def _store_key(cache_path: Any) -> Optional[str]:
+    path = store_path(cache_path)
+    return os.path.normcase(path) if path else None
+
+
 def _record_path(session_id: str, cache_path: Any) -> None:
     """Remember that *session_id* wrote beside *cache_path*. Never raises."""
     if not isinstance(cache_path, str) or not cache_path.strip():
@@ -114,7 +119,7 @@ def _take_paths(session_id: str, fallback: Any) -> List[Any]:
     paths: List[Any] = []
     seen: Set[Optional[str]] = set()
     for candidate in [*recorded, fallback]:
-        resolved = store_path(candidate)
+        resolved = _store_key(candidate)
         if resolved not in seen:
             seen.add(resolved)
             paths.append(candidate)
@@ -323,7 +328,7 @@ def mark_stripped(session_id: str, cache_path: Any) -> None:
     failure cannot lose it inside this process.
     """
     with _STRIPPED_LOCK:
-        _STRIPPED_FALLBACK.add((store_path(cache_path), session_id))
+        _STRIPPED_FALLBACK.add((_store_key(cache_path), session_id))
     _record_path(session_id, cache_path)
     try:
         with _store_lock(cache_path) as locked:
@@ -340,7 +345,7 @@ def mark_stripped(session_id: str, cache_path: Any) -> None:
 def stripped_sent(session_id: str, cache_path: Any) -> bool:
     """Return True when a stripped payload already went out in this window."""
     with _STRIPPED_LOCK:
-        if (store_path(cache_path), session_id) in _STRIPPED_FALLBACK:
+        if (_store_key(cache_path), session_id) in _STRIPPED_FALLBACK:
             return True
     try:
         return bool(_window(_read_store(cache_path), session_id).get("stripped"))
@@ -509,7 +514,7 @@ def _expire_at(session_id: str, cache_path: Any) -> None:
             if not locked:
                 return
             with _STRIPPED_LOCK:
-                _STRIPPED_FALLBACK.discard((store_path(cache_path), session_id))
+                _STRIPPED_FALLBACK.discard((_store_key(cache_path), session_id))
                 store = _read_store_for_update(cache_path)
                 if session_id not in store.get("windows", {}):
                     return
@@ -527,7 +532,7 @@ def forget_session_ids(session_id: str, cache_path: Any) -> None:
     paths = _take_paths(session_id, cache_path)
     with _STRIPPED_LOCK:
         for candidate in paths:
-            _STRIPPED_FALLBACK.discard((store_path(candidate), session_id))
+            _STRIPPED_FALLBACK.discard((_store_key(candidate), session_id))
     for candidate in paths:
         try:
             with _store_lock(candidate) as locked:

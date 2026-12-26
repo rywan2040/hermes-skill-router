@@ -187,7 +187,7 @@ def read(target: Target) -> Optional[Dict[str, Any]]:
     if path is None:
         return None
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(path, "r", encoding="utf-8-sig") as handle:
             data = json.load(handle)
     except FileNotFoundError:
         return None
@@ -200,7 +200,7 @@ def read(target: Target) -> Optional[Dict[str, Any]]:
     schema = data.get("schema")
     status = data.get("status")
     names = data.get("names")
-    if schema not in (LEGACY_SCHEMA, SCHEMA) or status not in STATUSES:
+    if isinstance(schema, bool) or schema not in (LEGACY_SCHEMA, SCHEMA) or status not in STATUSES:
         _log_once(
             f"shape:{path}",
             f"skill display: {path} does not hold a schema 1 or schema 2 record",

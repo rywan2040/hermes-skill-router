@@ -1384,6 +1384,20 @@ def test_a_cached_path_matches_the_name_the_host_would_give(tmp_path, monkeypatc
     library_module.reset_path_memo()
 
 
+@pytest.mark.parametrize("header,expected", [
+    ('name: "beta" # canonical\nmetadata:\n  name: alpha\n---', "beta"),
+    ('name: beta\ndescription: |\n  name: alpha\n---', "beta"),
+    ('description: ' + 'x' * 4200 + '\nname: beta\n---', "beta"),
+    ('name: beta\n---example', "alpha"),
+    ('---\nname: beta\n---', "alpha"),
+], ids=["nested", "literal", "long", "unclosed", "empty"])
+def test_cached_path_uses_only_complete_top_level_name(tmp_path, header, expected):
+    path = tmp_path / "alpha" / "SKILL.md"
+    path.parent.mkdir()
+    path.write_bytes(f"---\n{header}\nbody\n".replace("\n", "\r\n").encode("utf-8-sig"))
+    assert library_module._declared_name(str(path)) == expected
+
+
 def test_a_duplicate_name_takes_the_last_one_like_the_host_parser(tmp_path):
     """The host's parser keeps the last duplicate key, so validation does the same."""
     path = tmp_path / "dup" / "alpha" / "SKILL.md"

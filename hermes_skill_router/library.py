@@ -36,7 +36,6 @@ import json
 import logging
 import math
 import os
-import re
 import tempfile
 import threading
 from dataclasses import dataclass, replace
@@ -46,6 +45,7 @@ from . import associations, bm25, translations
 from .catalog import CatalogRows
 from .config import Config
 from .embed import parse_vector
+from .frontmatter import read_frontmatter
 from .fusion import (
     ASSOCIATION_SUPPORT_FLOOR,
     CandidateDiagnostic,
@@ -906,23 +906,13 @@ def _declared_name(path: str) -> Optional[str]:
     """
     parent = os.path.basename(os.path.dirname(path))
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as handle:
-            head = handle.read(4096)
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as handle:
+            header = read_frontmatter(handle)
     except OSError:
         return None
-    head = head.removeprefix("\ufeff")
-    if not head.startswith("---"):
-        return parent or None
-    end = re.search(r"\n---\s*(?:\n|$)", head[3:])
-    block = head[3 : end.start() + 3] if end else head[3:]
-    declared: Optional[str] = None
-    for line in block.splitlines():
-        if line.strip().startswith("name:"):
-            value = line.split(":", 1)[1].strip().strip("'\"")
-            if value:
-                declared = value
-    if declared:
-        return declared
+    name = header.get("name")
+    if isinstance(name, str) and name.strip():
+        return name.strip()
     return parent or None
 
 

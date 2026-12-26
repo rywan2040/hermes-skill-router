@@ -2300,7 +2300,8 @@ class _Resolver:
         hit = self._by_dir.get(head)
         if hit is not None:
             return hit
-        name = os.path.basename(normalised.rpartition(REFERENCE_SEGMENT)[0])
+        # Preserve the catalog spelling when only the directory marker changed case.
+        name = os.path.basename(normalised[:len(head)])
         return self.by_name(name) if name else None
 
 
@@ -3439,7 +3440,7 @@ def _skill_view_load(
         path = None if resolved is None else resolved[1]
     skill_path = path if path else ("" if resolved is None else resolved[1])
     file_path = call["file_path"]
-    if file_path is None or str(file_path).endswith("SKILL.md"):
+    if not file_path or os.path.normcase(os.path.basename(str(file_path))) == os.path.normcase("SKILL.md"):
         skill_md_seen.add(name)
         return _Load(
             evidence="tool",

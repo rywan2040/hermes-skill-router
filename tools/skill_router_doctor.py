@@ -9,6 +9,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from hermes_skill_router.frontmatter import read_frontmatter
+
 
 def _check(check_id: str, status: str, summary: str, *, advice: str = "", **details: Any) -> dict[str, Any]:
     item: dict[str, Any] = {"id": check_id, "status": status, "summary": summary}
@@ -129,38 +134,12 @@ def _cache_checks(cache: Path) -> list[dict[str, Any]]:
     return checks
 
 
-def _frontmatter(text: str) -> str:
-    """Return a complete YAML frontmatter block, or an empty string when it is absent."""
-    if text.startswith("\ufeff"):
-        text = text[1:]
-    if not text.startswith("---\n"):
-        return ""
-    end = text.find("\n---", 4)
-    return text[4:end] if end >= 0 else ""
-
-
-def _metadata_list(frontmatter: str, key: str) -> list[str]:
-    """Read a simple inline or block YAML string list without requiring a YAML dependency."""
-    lines = frontmatter.splitlines()
-    for index, line in enumerate(lines):
-        match = re.match(r"^(\s*)" + re.escape(key) + r":\s*(.*)$", line)
-        if not match:
-            continue
-        indent, raw = len(match.group(1)), match.group(2).strip()
-        if raw.startswith("[") and raw.endswith("]"):
-            values = raw[1:-1].split(",")
-        elif raw:
-            values = [raw]
-        else:
-            values = []
-            for following in lines[index + 1:]:
-                child = re.match(r"^(\s*)-\s+(.+?)\s*$", following)
-                if child and len(child.group(1)) > indent:
-                    values.append(child.group(2))
-                elif following.strip() and len(following) - len(following.lstrip()) <= indent:
-                    break
-        return [value.strip().strip("\\\"'") for value in values if value.strip()]
-    return []
+def _metadata_list(value: Any) -> list[str]:
+    if isinstance(value, str):
+        value = value.strip("[]").split(",")
+    if not isinstance(value, list):
+        return []
+    return [item.strip() for item in value if isinstance(item, str) and item.strip()]
 
 
 def _skill_coverage(home: Path, indexed_names: set[str]) -> dict[str, Any]:
@@ -175,19 +154,24 @@ def _skill_coverage(home: Path, indexed_names: set[str]) -> dict[str, Any]:
     for path in root.rglob("SKILL.md"):
         total += 1
         try:
-            text = path.read_text(encoding="utf-8-sig", errors="replace")
+            with path.open(encoding="utf-8-sig", errors="replace") as handle:
+                header = read_frontmatter(handle)
         except OSError:
             continue
-        frontmatter = _frontmatter(text)
-        name_match = re.search(r"(?m)^name:\s*([^\n#]+)", frontmatter)
-        name = name_match.group(1).strip().strip("\"'") if name_match else path.parent.name
-        platforms = {value.lower() for value in _metadata_list(frontmatter, "platforms")}
+        declared = header.get("name")
+        name = declared.strip() if isinstance(declared, str) and declared.strip() else path.parent.name
+        platforms = {value.lower() for value in _metadata_list(header.get("platforms"))}
         if platforms and "all" not in platforms and current not in platforms:
             platform_excluded.add(name)
             continue
+        metadata = header.get("metadata")
+        hermes = metadata.get("hermes") if isinstance(metadata, dict) else None
+        sources = [header, hermes] if isinstance(hermes, dict) else [header]
         gates = [field for field in ("requires_toolsets", "requires_tools", "session_platforms")
-                 if _metadata_list(frontmatter, field)]
-        gates.extend(re.findall(r"(?m)^\s*(fallback_for_[\w-]+):\s*(?:true|yes|1)\s*$", frontmatter, re.IGNORECASE))
+                 if any(_metadata_list(source.get(field)) for source in sources)]
+        gates.extend(sorted({key for source in sources for key, value in source.items()
+                             if isinstance(key, str) and key.startswith("fallback_for_")
+                             and str(value).lower() in ("true", "yes", "1")}))
         if gates:
             gated[name] = gates
             continue

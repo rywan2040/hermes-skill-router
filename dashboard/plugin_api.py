@@ -60,13 +60,13 @@ def settings_from(config: Any) -> Dict[str, Any]:
     plugins = config.get("plugins") if isinstance(config, Mapping) else None
     entries = plugins.get("entries") if isinstance(plugins, Mapping) else None
     entry = entries.get(PLUGIN_ID) if isinstance(entries, Mapping) else None
+    original = plugins.get(PLUGIN_ID) if isinstance(plugins, Mapping) else None
     if not isinstance(entry, Mapping):
-        return {}
-    settings = entry.get("settings")
-    legacy = entry.get("config")
-    merged = {str(name): value for name, value in legacy.items()} if isinstance(legacy, Mapping) else {}
-    if isinstance(settings, Mapping):
-        merged.update({str(name): value for name, value in settings.items()})
+        entry = {}
+    merged = {}
+    for source in (original, entry.get("config"), entry.get("settings")):
+        if isinstance(source, Mapping):
+            merged.update({str(name): value for name, value in source.items()})
     return merged
 
 

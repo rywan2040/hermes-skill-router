@@ -76,8 +76,8 @@ export function isMissingRoute(error) {
 
   const status = Number(error.statusCode)
 
-  if (Number.isInteger(status) && status === 404) {
-    return true
+  if (Number.isInteger(status) && status >= 100 && status <= 599) {
+    return status === 404
   }
 
   return /^\s*(?:Error:\s*)?404\b/.test(String(error.message ?? error))

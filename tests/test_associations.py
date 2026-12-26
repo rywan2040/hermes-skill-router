@@ -1098,6 +1098,37 @@ def test_backfill_keeps_automation_sessions_and_refuses_a_subagent_session(herme
     store.close()
 
 
+@pytest.mark.parametrize("filename,expected", [("references/NOTSKILL.md", []), ("", [1.0]),
+    pytest.param("skill.MD", [1.0], marks=pytest.mark.skipif(os.name != "nt", reason="Windows casing"))])
+def test_skill_view_matches_main_file_exactly(hermes, tmp_path, filename, expected):
+    hermes.session("file")
+    hermes.user("file", SUBSTANTIVE, T0 + 1000)
+    hermes.skill_view("file", "code-review", T0 + 2000, file_path=filename)
+    hermes.commit()
+    store = temp_store(tmp_path)
+    try:
+        backfilled(store, hermes.path)
+        assert [row["strength"] for row in load_rows(store)] == expected
+    finally:
+        store.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows casing")
+def test_reference_folder_case_preserves_skill_name(hermes, tmp_path):
+    hermes.session("case")
+    hermes.user("case", SUBSTANTIVE, T0 + 1000)
+    hermes.skill_view("case", "code-review", T0 + 2000)
+    hermes.user("case", "Read the rules reference for the same skill now", T0 + 3000)
+    hermes.read_reference("case", "skills/code-review/REFERENCES/rules.md", T0 + 4000)
+    hermes.commit()
+    store = temp_store(tmp_path)
+    try:
+        backfilled(store, hermes.path)
+        assert [row["strength"] for row in load_rows(store)] == [1.0, 0.5]
+    finally:
+        store.close()
+
+
 def test_a_skill_view_with_file_counts_only_after_the_skill_md_in_that_session(hermes, tmp_path: Path):
     hermes.session("s-follow-on")
     hermes.user("s-follow-on", SUBSTANTIVE, T0 + 1000)

@@ -76,7 +76,7 @@ export function readRecord(file) {
   let data
 
   try {
-    data = JSON.parse(readFileSync(file, 'utf8'))
+    data = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
   } catch {
     return idleRecord()
   }
@@ -213,7 +213,7 @@ export function expandPath(argument) {
     return homedir()
   }
 
-  return text.startsWith('~/') ? join(homedir(), text.slice(2)) : text
+  return text.startsWith('~/') || text.startsWith('~' + sep) ? join(homedir(), text.slice(2)) : text
 }
 
 /** The default path as the help line spells it (`~` instead of this machine's home dir). */

@@ -306,6 +306,25 @@ def test_dashboard_reads_never_create_or_clear_switch_warnings(tmp_path, plugin_
     assert switches.read_bytes() == before
 
 
+def test_original_plugin_section_supplies_missing_display_settings(plugin_api):
+    config = {"plugins": {
+        plugin_api.PLUGIN_ID: {"showSuggestions": False, "suggestionsPath": "old.json"},
+        "entries": {plugin_api.PLUGIN_ID: {"config": {"suggestionsPath": "legacy.json"}}},
+    }}
+    assert plugin_api.settings_from(config) == {"showSuggestions": False, "suggestionsPath": "legacy.json"}
+
+
+def test_boolean_schema_is_invalid(tmp_path, plugin_api):
+    path = write_record(tmp_path / "suggestions.json", schema=True)
+    assert plugin_api.answer(path) == {"status": "idle", "names": []}
+
+
+def test_dashboard_reads_utf8_bom_record(tmp_path, plugin_api):
+    path = tmp_path / "suggestions.json"
+    path.write_text(json.dumps(RECORD), encoding="utf-8-sig")
+    assert plugin_api.answer(path)["names"] == RECORD["names"]
+
+
 def test_settings_from_reads_the_documented_entry(plugin_api):
     config = {"plugins": {"entries": {"hermes-skill-router": {"settings": {"suggestionsPath": "/tmp/x.json"}}}}}
 
@@ -592,6 +611,7 @@ out.times = {
 
 
 out.failure = {
+  conflicting: isMissingRoute({ statusCode: 500, message: '404 upstream failure' }),
   missing: isMissingRoute(new Error('404: Not Found')),
   none: isMissingRoute(null),
   server: isMissingRoute(new Error('500: boom')),
@@ -881,6 +901,7 @@ out.tampered = {
 }
 
 out.paths = {
+  native: expandPath('~' + String.fromCharCode(92) + 'custom.json'),
   absolute: expandPath('/tmp/custom.json'),
   blank: expandPath('  '),
   home: expandPath('~/custom.json'),
@@ -889,6 +910,8 @@ out.paths = {
 }
 out.helpPath = { default: helpPath(), other: helpPath('/tmp/custom.json') }
 out.homedir = homedir()
+writeFileSync('bom.json', String.fromCharCode(0xfeff) + JSON.stringify(record({})))
+out.bomNames = readRecord('bom.json').names
 
 console.log(JSON.stringify(out))
 """
@@ -1063,7 +1086,8 @@ def test_the_desktop_pane_reads_the_plugin_route(desktop):
 
 
 def test_the_desktop_pane_reports_a_missing_route_and_a_failed_read(desktop):
-    assert desktop["failure"] == {"missing": True, "none": False, "server": False, "statusCode": True}
+    assert desktop["failure"] == {"missing": True, "none": False, "server": False, "statusCode": True,
+                                  "conflicting": False}
     assert desktop["lines"]["enable"] in desktop["missingRoute"]["text"]
     assert desktop["missingRoute"]["leaked"] == []
     assert desktop["lines"]["readError"] in desktop["readError"]["text"]
@@ -1100,6 +1124,15 @@ def test_the_tui_widget_declares_an_ambient_fixed_width_card(tui):
     assert tui["widget"]["width"] == tui["constants"]["width"]
     assert "record.json" in tui["widget"]["usage"]
     assert tui["constants"]["poll"] == 500
+
+
+def test_tui_reads_utf8_bom_record(tui):
+    assert tui["bomNames"] == RECORD["names"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows separator")
+def test_tui_expands_native_home_path(tui):
+    assert tui["paths"]["native"] == os.path.join(tui["homedir"], "custom.json")
 
 
 def test_the_tui_widget_defaults_to_the_plugins_record_path(tui):

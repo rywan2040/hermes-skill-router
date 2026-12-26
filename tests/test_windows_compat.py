@@ -284,6 +284,39 @@ def test_resolver_matches_reference_and_read_paths_with_either_separator(tmp_pat
 # Anonymous caller cleanup
 
 
+@pytest.mark.parametrize("event", ["compaction", "anonymous-end"])
+def test_cleanup_preserves_switch_warning_state(event):
+    plugin = _load_plugin_module()
+    plugin.load({"showSuggestions": False})
+    path = Path(os.environ["HERMES_SKILL_ROUTER_SWITCHES_PATH"])
+    before = path.read_bytes()
+    if event == "compaction":
+        plugin.on_post_compaction(session_id="session")
+    else:
+        plugin.on_session_end(task_id="anonymous")
+    assert path.read_bytes() == before
+
+
+def test_duplicate_compaction_ids_advance_generation_once(tmp_path):
+    plugin = _load_plugin_module()
+    wb = sys.modules[plugin.__name__ + ".hermes_skill_router.writeback"]
+    path = str(tmp_path / "index.json")
+    wb.mark_stripped("duplicate", path)
+    before = wb.generation("duplicate", path)
+    plugin.on_post_compaction(session_id="duplicate", old_session_id="duplicate", cache_path=path)
+    assert wb.generation("duplicate", path) == before + 1
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows casing")
+def test_store_aliases_advance_generation_once(tmp_path, monkeypatch):
+    monkeypatch.delenv(writeback.STORE_PATH_ENV)
+    path = str(tmp_path / "Case" / "index.json")
+    writeback.mark_stripped("case", path)
+    before = writeback.generation("case", path)
+    writeback.expire_window("case", path.upper())
+    assert writeback.generation("case", path) == before + 1
+
+
 def test_session_end_cleans_anonymous_writeback_window_and_keeps_named(tmp_path):
     plugin = _load_plugin_module()
     prefix = plugin.__name__ + "."
@@ -304,7 +337,7 @@ def test_session_end_cleans_anonymous_writeback_window_and_keeps_named(tmp_path)
 
         plugin.on_session_end(session_id="", task_id=anonymous)
         assert anonymous not in wb._WRITTEN_PATHS
-        assert (wb.store_path(cache_path), anonymous) not in wb._STRIPPED_FALLBACK
+        assert (wb._store_key(cache_path), anonymous) not in wb._STRIPPED_FALLBACK
         assert anonymous not in wb._read_store(cache_path).get("windows", {})
         assert not sm.dumped("", task_id=anonymous)
         assert sm._PARTITIONS.get(anonymous) is None
