@@ -3,4 +3,6 @@ starlette
 uvicorn
 numpy
 pyyaml
+httpx
+onnxruntime
 pytest
